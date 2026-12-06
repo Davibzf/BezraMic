@@ -74,18 +74,18 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            echo "BEZRA_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           else
-            mkdir -p ~/.android
-            keytool -genkeypair -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey \
-              -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            echo "::warning::Sem o secret BEZRA_KEYSTORE_B64: APK assinado com chave temporária (atualizações exigem reinstalar)."
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storepass android -alias bezramic \
+              -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Bezra Mic,O=Bezratech,C=BR"
           fi
+          echo "BEZRA_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
       - name: APK de release
         working-directory: android
         env:
-          BEZRA_KEYSTORE_PASSWORD: ${{ secrets.BEZRA_KEYSTORE_PASSWORD }}
-          BEZRA_KEY_ALIAS: ${{ secrets.BEZRA_KEY_ALIAS }}
-          BEZRA_KEY_PASSWORD: ${{ secrets.BEZRA_KEY_PASSWORD }}
+          BEZRA_KEYSTORE_PASSWORD: ${{ secrets.BEZRA_KEYSTORE_B64 != '' && secrets.BEZRA_KEYSTORE_PASSWORD || 'android' }}
+          BEZRA_KEY_ALIAS: ${{ secrets.BEZRA_KEYSTORE_B64 != '' && secrets.BEZRA_KEY_ALIAS || 'bezramic' }}
+          BEZRA_KEY_PASSWORD: ${{ secrets.BEZRA_KEYSTORE_B64 != '' && secrets.BEZRA_KEY_PASSWORD || 'android' }}
         run: |
           chmod +x gradlew
           set -o pipefail
