@@ -91,7 +91,7 @@ O GitHub Actions (`.github/workflows/build.yml`) gera tudo a cada push:
 | `BezraMic-Linux.deb` / `BezraMic-Linux.AppImage` | Linux |
 | `BezraMic-macOS.dmg` | macOS (beta, universal) |
 
-Ao criar uma tag `v1.0.0`, os arquivos são publicados numa Release com esses nomes fixos. O site aponta
+Quando a versão em `desktop/src-tauri/tauri.conf.json` ainda não tem Release, o envio para `main` publica uma (`v<versão>`) com esses nomes fixos. Para lançar uma nova, suba a versão ali (e `versionName` no Android) e envie. O site aponta
 para `releases/latest/download/<arquivo>`, então cada nova versão já aparece nele sem mudar nada.
 
 ## Site de instalação

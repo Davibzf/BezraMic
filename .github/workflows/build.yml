@@ -14,6 +14,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   core:
     name: Núcleo Rust (testes)
@@ -175,18 +179,38 @@ jobs:
           path: dist/*
 
   release:
+    # Publica uma Release quando a versão do app (desktop/src-tauri/tauri.conf.json) ainda não tem uma:
+    # basta subir a versão e enviar para main. Uma tag v* enviada à mão também publica.
     name: Publicar release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [core, android, windows, linux, macos]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Versão
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAG="${GITHUB_REF#refs/tags/}"; else
+            TAG="v$(jq -r .version desktop/src-tauri/tauri.conf.json)"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG já existe; nada a publicar."; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/download-artifact@v4
+        if: steps.v.outputs.skip == 'false'
         with:
           path: dist
           merge-multiple: true
-      - run: ls -la dist
+      - if: steps.v.outputs.skip == 'false'
+        run: ls -la dist
       - uses: softprops/action-gh-release@v2
+        if: steps.v.outputs.skip == 'false'
         with:
+          tag_name: ${{ steps.v.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Bezra Mic ${{ steps.v.outputs.tag }}
           files: dist/*
           generate_release_notes: true
           make_latest: true
