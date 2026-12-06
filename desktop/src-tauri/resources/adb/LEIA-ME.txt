@@ -1,0 +1,4 @@
+Nesta pasta o build de Windows coloca o ADB (Android Platform-Tools: adb.exe,
+AdbWinApi.dll, AdbWinUsbApi.dll), baixado do site oficial do Google pelo
+workflow do GitHub Actions. É ele que faz a conexão por cabo USB.
+Em builds locais, se esta pasta estiver sem o ADB, o app procura o adb no PATH.

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Bezra Mic",
+  "version": "1.0.0",
+  "identifier": "br.com.bezratech.mic",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Bezra Mic",
+        "width": 1120,
+        "height": 790,
+        "minWidth": 940,
+        "minHeight": 660,
+        "center": true,
+        "decorations": false,
+        "visible": false,
+        "resizable": true,
+        "backgroundColor": "#141413"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Bezratech",
+    "copyright": "© 2026 Bezratech",
+    "category": "Utility",
+    "shortDescription": "Use o celular como microfone do PC",
+    "longDescription": "Bezra Mic transforma o celular em microfone do computador, por Wi-Fi ou cabo USB, com latência baixíssima.",
+    "homepage": "https://www.bezratech.com.br",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": ["resources/adb/*"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["PortugueseBR"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      },
+      "wix": {
+        "language": "pt-BR"
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": ["pulseaudio-utils | pipewire-pulse"]
+      }
+    }
+  }
+}

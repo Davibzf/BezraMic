@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A2825"/>
+      <stop offset="1" stop-color="#141413"/>
+    </linearGradient>
+    <linearGradient id="coral" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#E3A58F"/>
+      <stop offset="0.55" stop-color="#CC785C"/>
+      <stop offset="1" stop-color="#9C5038"/>
+    </linearGradient>
+  </defs>
+  <rect x="40" y="40" width="944" height="944" rx="212" fill="url(#tile)"/>
+  <rect x="41.5" y="41.5" width="941" height="941" rx="210.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="3"/>
+  <!-- cápsula do microfone -->
+  <rect x="402" y="206" width="220" height="372" rx="110" fill="none" stroke="url(#coral)" stroke-width="58"/>
+  <!-- grade da cápsula (traços angulares, ecoando o símbolo) -->
+  <path d="M458 330 L512 300 L566 330 M458 410 L512 380 L566 410" fill="none" stroke="url(#coral)" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+  <!-- suporte -->
+  <path d="M316 470 V500 A196 196 0 0 0 708 500 V470" fill="none" stroke="url(#coral)" stroke-width="58" stroke-linecap="round"/>
+  <path d="M512 696 V800 M410 812 H614" fill="none" stroke="url(#coral)" stroke-width="58" stroke-linecap="round"/>
+</svg>

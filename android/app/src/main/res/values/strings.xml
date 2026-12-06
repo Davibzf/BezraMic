@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Bezra Mic</string>
+    <string name="channel_name">Microfone ativo</string>
+    <string name="channel_desc">Mostra quando o Bezra Mic está pronto ou transmitindo para o computador.</string>
+</resources>

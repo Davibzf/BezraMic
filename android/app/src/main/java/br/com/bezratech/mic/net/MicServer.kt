@@ -1,0 +1,332 @@
+package br.com.bezratech.mic.net
+
+import android.os.Process
+import android.util.Log
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.security.SecureRandom
+import java.util.ArrayDeque
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/**
+ * Servidor do celular: aceita UM computador por vez, autentica por PIN (desafio-resposta,
+ * o PIN nunca trafega), responde à descoberta na rede e envia o áudio por UDP (Wi-Fi) ou
+ * pelo próprio TCP (USB via `adb forward`).
+ */
+class MicServer(
+    private val deviceId: ByteArray,
+    private val name: () -> String,
+    private val pin: () -> String,
+    private val redundancy: () -> Boolean,
+    private val listener: Listener,
+) {
+    interface Listener {
+        fun onClientConnected(session: ClientSession)
+        fun onClientDisconnected(reason: String)
+        fun onMuteRequested(muted: Boolean)
+        fun onAuthFailed(lockedSeconds: Int)
+        fun onServerError(message: String)
+    }
+
+    @Volatile private var running = false
+    @Volatile var active: ClientSession? = null
+        private set
+    private var server: ServerSocket? = null
+    private var udp: DatagramSocket? = null
+    private var discovery: DatagramSocket? = null
+    private val threads = mutableListOf<Thread>()
+    private val rnd = SecureRandom()
+
+    // proteção contra força bruta do PIN
+    private val failures = ArrayDeque<Long>()
+    @Volatile private var lockedUntil = 0L
+
+    fun start() {
+        if (running) return
+        running = true
+        try {
+            server = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(Protocol.TCP_PORT))
+            }
+            udp = DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(Protocol.TCP_PORT))
+                trafficClass = 0xB8 // DSCP EF (voz): roteadores com WMM priorizam
+                sendBufferSize = 64 * 1024
+            }
+            discovery = DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                bind(InetSocketAddress(Protocol.DISCOVERY_PORT))
+            }
+        } catch (e: Exception) {
+            running = false
+            stop()
+            listener.onServerError("Porta ${Protocol.TCP_PORT} ocupada: feche outros apps de microfone. (${e.message})")
+            return
+        }
+        spawn("bzmic-accept") { acceptLoop() }
+        spawn("bzmic-udp") { udpLoop() }
+        spawn("bzmic-discovery") { discoveryLoop() }
+    }
+
+    fun stop() {
+        running = false
+        active?.close("O celular parou a transmissão")
+        runCatching { server?.close() }
+        runCatching { udp?.close() }
+        runCatching { discovery?.close() }
+        threads.forEach { runCatching { it.join(300) } }
+        threads.clear()
+    }
+
+    private fun spawn(name: String, body: () -> Unit) {
+        threads += Thread({
+            try { body() } catch (e: Exception) { if (running) Log.w("BezraMic", "$name: ${e.message}") }
+        }, name).apply { isDaemon = true; start() }
+    }
+
+    // ------------------------------------------------------------- descoberta
+
+    private fun discoveryLoop() {
+        val sock = discovery ?: return
+        val buf = ByteArray(64)
+        val pkt = DatagramPacket(buf, buf.size)
+        while (running) {
+            pkt.length = buf.size
+            try { sock.receive(pkt) } catch (e: SocketException) { break }
+            if (Protocol.startsWith(buf, pkt.length, Protocol.DISCOVER_QUERY)) {
+                val reply = Protocol.discoveryReply(deviceId, name(), active != null)
+                runCatching { sock.send(DatagramPacket(reply, reply.size, pkt.socketAddress)) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- UDP (punch)
+
+    private fun udpLoop() {
+        val sock = udp ?: return
+        val buf = ByteArray(64)
+        val pkt = DatagramPacket(buf, buf.size)
+        while (running) {
+            pkt.length = buf.size
+            try { sock.receive(pkt) } catch (e: SocketException) { break }
+            if (pkt.length == 8 && Protocol.startsWith(buf, 8, Protocol.PUNCH_MAGIC)) {
+                val s = active ?: continue
+                if (Protocol.readU32(buf, 4) == s.sessionId && s.remoteIp == pkt.address) {
+                    s.udpPeer = pkt.socketAddress as InetSocketAddress
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- TCP
+
+    private fun acceptLoop() {
+        val ss = server ?: return
+        while (running) {
+            val sock = try { ss.accept() } catch (e: SocketException) { break }
+            spawn("bzmic-client") { handle(sock) }
+        }
+    }
+
+    private fun handle(sock: Socket) {
+        sock.tcpNoDelay = true
+        sock.soTimeout = 5000
+        sock.trafficClass = 0xB8
+        val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 4096))
+        val out = sock.getOutputStream()
+        val header = ByteArray(4)
+        val buf = ByteArray(1024)
+        try {
+            val nonceS = ByteArray(Protocol.NONCE_LEN).also { rnd.nextBytes(it) }
+            out.write(Protocol.hello(deviceId, nonceS, name()))
+            out.flush()
+            val (frame, len) = Protocol.readFrame(input, header, buf)
+            if ((frame[0].toInt() and 0xFF) != Protocol.AUTH) { sock.close(); return }
+            val auth = Protocol.parseAuth(frame, len)
+
+            if (auth.version != Protocol.VERSION) {
+                out.write(Protocol.authFail(Protocol.FAIL_VERSION, 0)); sock.close(); return
+            }
+            val now = System.currentTimeMillis()
+            if (now < lockedUntil) {
+                out.write(Protocol.authFail(Protocol.FAIL_LOCKED, (lockedUntil - now).toInt())); sock.close(); return
+            }
+            val currentPin = pin()
+            if (!Protocol.verifyClient(currentPin, nonceS, auth.nonce, auth.mac)) {
+                val locked = registerFailure()
+                out.write(
+                    if (locked > 0) Protocol.authFail(Protocol.FAIL_LOCKED, locked * 1000)
+                    else Protocol.authFail(Protocol.FAIL_BAD_PIN, 0)
+                )
+                listener.onAuthFailed(locked)
+                sock.close()
+                return
+            }
+            synchronized(this) {
+                if (active != null) {
+                    out.write(Protocol.authFail(Protocol.FAIL_BUSY, 0)); sock.close(); return
+                }
+                val transport = if (sock.inetAddress.isLoopbackAddress) Protocol.TRANSPORT_TCP else auth.transport
+                val red = redundancy() && transport == Protocol.TRANSPORT_UDP
+                val session = ClientSession(sock, out, udp!!, rnd.nextInt(), transport, red, auth.name.ifBlank { "Computador" })
+                out.write(Protocol.authOk(Protocol.serverMac(currentPin, auth.nonce, nonceS), session.sessionId, red))
+                out.flush()
+                failures.clear()
+                active = session
+                listener.onClientConnected(session)
+            }
+            controlLoop(active!!, input, header, buf)
+        } catch (e: Exception) {
+            if (active?.socket !== sock) runCatching { sock.close() }
+        }
+    }
+
+    private fun registerFailure(): Int {
+        val now = System.currentTimeMillis()
+        synchronized(failures) {
+            failures.addLast(now)
+            while (failures.isNotEmpty() && now - failures.first() > 60_000) failures.removeFirst()
+            if (failures.size >= 5) {
+                lockedUntil = now + 30_000
+                failures.clear()
+                return 30
+            }
+        }
+        return 0
+    }
+
+    private fun controlLoop(s: ClientSession, input: DataInputStream, header: ByteArray, buf: ByteArray) {
+        s.socket.soTimeout = 6000 // o PC manda PING a cada 1 s
+        var reason = "O computador desconectou"
+        try {
+            while (running && !s.closed) {
+                val (frame, len) = Protocol.readFrame(input, header, buf)
+                when (frame[0].toInt() and 0xFF) {
+                    Protocol.PING -> s.sendControl(Protocol.pong(Protocol.Reader(frame, 1, len).u64()))
+                    Protocol.SET_MUTE -> listener.onMuteRequested(Protocol.Reader(frame, 1, len).u8() != 0)
+                    Protocol.BYE -> { reason = "O computador encerrou a conexão"; break }
+                }
+            }
+        } catch (e: SocketTimeoutException) {
+            reason = "Conexão perdida (o computador parou de responder)"
+        } catch (e: Exception) {
+            if (!s.closed) reason = "Conexão perdida"
+        }
+        val closedByUs = s.closed
+        s.close(null)
+        synchronized(this) { if (active === s) active = null }
+        listener.onClientDisconnected(if (closedByUs) s.closeReason ?: reason else reason)
+    }
+}
+
+/** Uma conexão autenticada. `sendAudio` é chamado pela thread de captura. */
+class ClientSession(
+    val socket: Socket,
+    private val out: OutputStream,
+    private val udp: DatagramSocket,
+    val sessionId: Int,
+    val transport: Int,
+    val redundancy: Boolean,
+    val clientName: String,
+) {
+    val remoteIp = socket.inetAddress!!
+    @Volatile var udpPeer: InetSocketAddress? = null
+    @Volatile var closed = false
+        private set
+    @Volatile var closeReason: String? = null
+        private set
+    private val writeLock = Any()
+
+    // UDP: pacote pré-alocado [sessão][seq][flags][quadro][quadro anterior]
+    private val pkt = ByteArray(4 + 4 + 1 + Protocol.FRAME_BYTES * 2)
+    private val prev = ByteArray(Protocol.FRAME_BYTES)
+    private var prevState = 0 // 0 = nenhum, 1 = áudio, 2 = silêncio
+    private val dgram = DatagramPacket(pkt, pkt.size)
+
+    // TCP: fila com buffers reciclados — a captura nunca bloqueia esperando a rede
+    private val pool = ArrayBlockingQueue<ByteArray>(32)
+    private val ready = ArrayBlockingQueue<ByteArray>(32)
+    private var sender: Thread? = null
+
+    init {
+        Protocol.writeU32(pkt, 0, sessionId)
+        if (transport == Protocol.TRANSPORT_TCP) {
+            repeat(32) { pool.offer(ByteArray(4 + 1 + 4 + 1 + Protocol.FRAME_BYTES)) }
+            sender = Thread({ senderLoop() }, "bzmic-tcp-send").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    fun sendAudio(seq: Int, pcm: ByteArray?) {
+        if (closed) return
+        if (transport == Protocol.TRANSPORT_UDP) {
+            val peer = udpPeer ?: return
+            Protocol.writeU32(pkt, 4, seq)
+            var flags = if (pcm == null) Protocol.FLAG_SILENT else 0
+            var len = 9
+            if (pcm != null) { System.arraycopy(pcm, 0, pkt, len, Protocol.FRAME_BYTES); len += Protocol.FRAME_BYTES }
+            if (redundancy && prevState != 0) {
+                flags = flags or Protocol.FLAG_HAS_PREV
+                if (prevState == 2) flags = flags or Protocol.FLAG_PREV_SILENT
+                else { System.arraycopy(prev, 0, pkt, len, Protocol.FRAME_BYTES); len += Protocol.FRAME_BYTES }
+            }
+            pkt[8] = flags.toByte()
+            if (redundancy) {
+                if (pcm != null) { System.arraycopy(pcm, 0, prev, 0, Protocol.FRAME_BYTES); prevState = 1 } else prevState = 2
+            }
+            dgram.setData(pkt, 0, len)
+            dgram.socketAddress = peer
+            try { udp.send(dgram) } catch (_: Exception) { }
+        } else {
+            val b = pool.poll() ?: ready.poll() ?: return // rede travada: descarta o mais antigo
+            val payload = 1 + 4 + 1 + (if (pcm != null) Protocol.FRAME_BYTES else 0)
+            Protocol.writeU32(b, 0, payload)
+            b[4] = Protocol.AUDIO.toByte()
+            Protocol.writeU32(b, 5, seq)
+            b[9] = (if (pcm == null) Protocol.FLAG_SILENT else 0).toByte()
+            if (pcm != null) System.arraycopy(pcm, 0, b, 10, Protocol.FRAME_BYTES)
+            if (!ready.offer(b)) pool.offer(b)
+        }
+    }
+
+    private fun senderLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        try {
+            while (!closed) {
+                val b = ready.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                val len = 4 + Protocol.readU32(b, 0)
+                synchronized(writeLock) { out.write(b, 0, len) }
+                pool.offer(b)
+            }
+        } catch (_: Exception) {
+            close(null)
+        }
+    }
+
+    fun sendControl(bytes: ByteArray) {
+        if (closed) return
+        try { synchronized(writeLock) { out.write(bytes); out.flush() } } catch (_: Exception) { close(null) }
+    }
+
+    fun close(reason: String?) {
+        if (closed) return
+        closeReason = reason
+        if (reason != null) runCatching { synchronized(writeLock) { out.write(Protocol.bye(0)); out.flush() } }
+        closed = true
+        runCatching { socket.close() }
+    }
+}

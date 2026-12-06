@@ -1,0 +1,324 @@
+package br.com.bezratech.mic.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.wifi.WifiManager
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import br.com.bezratech.mic.MainActivity
+import br.com.bezratech.mic.R
+import br.com.bezratech.mic.audio.CaptureEngine
+import br.com.bezratech.mic.net.ClientSession
+import br.com.bezratech.mic.net.MicServer
+import br.com.bezratech.mic.net.Protocol
+import br.com.bezratech.mic.state.MicSettings
+import br.com.bezratech.mic.state.MicState
+import br.com.bezratech.mic.state.NetAddress
+import br.com.bezratech.mic.state.Phase
+import java.net.Inet4Address
+import java.net.NetworkInterface
+
+/**
+ * Serviço em primeiro plano (tipo microfone): mantém o servidor ativo com a tela apagada,
+ * segura Wi-Fi em modo de baixa latência e só liga o microfone enquanto um PC estiver
+ * conectado — o indicador de microfone do Android aparece apenas durante a transmissão.
+ */
+class MicService : Service(), MicServer.Listener {
+
+    private var server: MicServer? = null
+    private var capture: CaptureEngine? = null
+    private var session: ClientSession? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private var streamStart = 0L
+    private var lastSettings: MicSettings? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (server == null && intent?.action != ACTION_START) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent?.action) {
+            ACTION_STOP -> { shutdown(); return START_NOT_STICKY }
+            ACTION_MUTE -> { setMuted(!MicState.ui.value.muted); return START_NOT_STICKY }
+            ACTION_SETTINGS -> { applySettings(); return START_NOT_STICKY }
+        }
+        if (server != null) return START_NOT_STICKY
+        MicState.init(this)
+        createChannel()
+        ServiceCompat.startForeground(
+            this, NOTIF_ID, buildNotification(),
+            if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
+        )
+        acquireLocks()
+        lastSettings = MicState.settings.value
+        val s = MicServer(
+            deviceId = MicState.deviceId(this),
+            name = { MicState.settings.value?.deviceName ?: "Android" },
+            pin = { MicState.ui.value.pin },
+            redundancy = { MicState.settings.value?.redundancy ?: true },
+            listener = this,
+        )
+        server = s
+        s.start()
+        MicState.update { it.copy(phase = Phase.LISTENING, error = null) }
+        refreshAddresses()
+        watchNetwork()
+        main.post(ticker)
+        return START_NOT_STICKY
+    }
+
+    // ------------------------------------------------------------- servidor
+
+    override fun onClientConnected(session: ClientSession) {
+        this.session = session
+        val settings = MicState.settings.value ?: return
+        val eng = CaptureEngine(
+            this, settings,
+            sink = { seq, pcm -> session.sendAudio(seq, pcm) },
+            onLevel = { MicState.setLevel(it) },
+            onError = { msg -> MicState.update { it.copy(error = msg) }; session.close("Falha no microfone") },
+        )
+        eng.muted = MicState.ui.value.muted
+        capture = eng
+        eng.start()
+        streamStart = System.currentTimeMillis()
+        val usb = session.transport == Protocol.TRANSPORT_TCP
+        MicState.update {
+            it.copy(
+                phase = Phase.STREAMING,
+                clientName = session.clientName,
+                clientAddress = if (usb) null else session.remoteIp.hostAddress,
+                transport = if (usb) "Cabo USB" else "Wi-Fi",
+                error = null,
+            )
+        }
+        sendState()
+        updateNotification()
+    }
+
+    override fun onClientDisconnected(reason: String) {
+        capture?.stop()
+        capture = null
+        session = null
+        MicState.setLevel(0f)
+        if (server != null) {
+            MicState.update { it.copy(phase = Phase.LISTENING, clientName = null, clientAddress = null, transport = null, streamedSeconds = 0) }
+            updateNotification()
+        }
+    }
+
+    override fun onMuteRequested(muted: Boolean) = main.post { setMuted(muted) }.let { }
+
+    override fun onAuthFailed(lockedSeconds: Int) {
+        MicState.update {
+            it.copy(
+                lockedSeconds = lockedSeconds,
+                error = if (lockedSeconds > 0) "Muitas tentativas com PIN errado. Bloqueado por $lockedSeconds s."
+                else "Um computador tentou conectar com o PIN errado.",
+            )
+        }
+    }
+
+    override fun onServerError(message: String) {
+        MicState.update { it.copy(error = message) }
+        main.post { shutdown() }
+    }
+
+    // ------------------------------------------------------------- ações
+
+    private fun setMuted(muted: Boolean) {
+        MicState.update { it.copy(muted = muted) }
+        capture?.muted = muted
+        sendState()
+        updateNotification()
+    }
+
+    /** Mudanças de ajuste em tempo real: ganho é instantâneo; fonte/efeitos reiniciam a captura. */
+    private fun applySettings() {
+        val s = MicState.settings.value ?: return
+        val old = lastSettings
+        lastSettings = s
+        val eng = capture ?: return
+        eng.setGainDb(s.gainDb)
+        if (old != null && (old.source != s.source || old.noiseSuppression != s.noiseSuppression || old.autoGain != s.autoGain)) {
+            val sess = session ?: return
+            val seq = eng.nextSeq
+            eng.stop()
+            val n = CaptureEngine(
+                this, s,
+                sink = { q, pcm -> sess.sendAudio(q, pcm) },
+                onLevel = { MicState.setLevel(it) },
+                onError = { msg -> MicState.update { it.copy(error = msg) }; sess.close("Falha no microfone") },
+            )
+            n.muted = MicState.ui.value.muted
+            capture = n
+            n.start(seq) // sequência contínua: o PC trata a troca como uma breve lacuna
+            sendState()
+        }
+    }
+
+    private fun sendState() {
+        val s = session ?: return
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val battery = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).let { if (it in 0..100) it else 255 }
+        s.sendControl(Protocol.state(MicState.ui.value.muted, battery, MicState.settings.value?.source?.id ?: 0))
+    }
+
+    private var tick = 0
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (server == null) return
+            tick++
+            if (session != null) {
+                MicState.update { it.copy(streamedSeconds = (System.currentTimeMillis() - streamStart) / 1000) }
+                if (tick % 30 == 0) sendState()
+            }
+            if (MicState.ui.value.lockedSeconds > 0) {
+                MicState.update { it.copy(lockedSeconds = it.lockedSeconds - 1) }
+            }
+            if (tick % 5 == 0) refreshAddresses()
+            main.postDelayed(this, 1000)
+        }
+    }
+
+    private fun refreshAddresses() {
+        val list = mutableListOf<NetAddress>()
+        runCatching {
+            for (ni in NetworkInterface.getNetworkInterfaces()) {
+                if (!ni.isUp || ni.isLoopback) continue
+                val label = when {
+                    ni.name.startsWith("wlan") -> "Wi-Fi"
+                    ni.name.startsWith("swlan") || ni.name.startsWith("ap") -> "Roteador do celular"
+                    ni.name.startsWith("rndis") || ni.name.startsWith("usb") || ni.name.startsWith("ncm") -> "Ancoragem USB"
+                    ni.name.startsWith("eth") -> "Cabo de rede"
+                    ni.name.startsWith("rmnet") || ni.name.startsWith("ccmni") || ni.name.startsWith("tun") -> continue
+                    else -> ni.name
+                }
+                for (a in ni.inetAddresses) if (a is Inet4Address && !a.isLoopbackAddress) list += NetAddress(label, a.hostAddress ?: continue)
+            }
+        }
+        list.sortBy { if (it.label == "Wi-Fi") 0 else 1 }
+        if (list != MicState.ui.value.addresses) MicState.update { it.copy(addresses = list) }
+    }
+
+    private fun watchNetwork() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { main.postDelayed({ refreshAddresses() }, 500) }
+            override fun onLost(network: Network) { main.postDelayed({ refreshAddresses() }, 500) }
+        }
+        runCatching { cm.registerDefaultNetworkCallback(cb); netCallback = cb }
+    }
+
+    private fun acquireLocks() {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifiLock = wm.createWifiLock(mode, "BezraMic:wifi").apply { setReferenceCounted(false); acquire() }
+        multicastLock = wm.createMulticastLock("BezraMic:discovery").apply { setReferenceCounted(false); acquire() }
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BezraMic:stream").apply { setReferenceCounted(false); acquire() }
+    }
+
+    private fun shutdown() {
+        main.removeCallbacks(ticker)
+        capture?.stop()
+        capture = null
+        server?.stop()
+        server = null
+        session = null
+        netCallback?.let { cb -> runCatching { (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(cb) } }
+        netCallback = null
+        runCatching { wifiLock?.release() }
+        runCatching { multicastLock?.release() }
+        runCatching { wakeLock?.release() }
+        MicState.setLevel(0f)
+        MicState.update { it.copy(phase = Phase.OFF, clientName = null, clientAddress = null, transport = null, streamedSeconds = 0) }
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        if (server != null) shutdown()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------- notificação
+
+    private fun createChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW).apply {
+                description = getString(R.string.channel_desc)
+                setShowBadge(false)
+            }
+        )
+    }
+
+    private fun buildNotification(): Notification {
+        val ui = MicState.ui.value
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        fun action(a: String, code: Int) = PendingIntent.getService(this, code, Intent(this, MicService::class.java).setAction(a), PendingIntent.FLAG_IMMUTABLE)
+        val (title, text) = when {
+            ui.phase == Phase.STREAMING && ui.muted -> "Microfone silenciado" to "Conectado a ${ui.clientName} · ${ui.transport}"
+            ui.phase == Phase.STREAMING -> "Transmitindo para ${ui.clientName}" to "${ui.transport} · 48 kHz"
+            else -> "Pronto para conectar" to (ui.addresses.firstOrNull()?.let { "IP ${it.address} · PIN ${ui.pin}" } ?: "PIN ${ui.pin}")
+        }
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_mic)
+            .setColor(ContextCompat.getColor(this, R.color.coral))
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .apply {
+                if (ui.phase == Phase.STREAMING) addAction(0, if (ui.muted) "Ativar" else "Silenciar", action(ACTION_MUTE, 1))
+            }
+            .addAction(0, "Parar", action(ACTION_STOP, 2))
+            .build()
+    }
+
+    private fun updateNotification() {
+        main.post {
+            if (server != null) getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification())
+        }
+    }
+
+    companion object {
+        private const val CHANNEL = "bezra_mic"
+        private const val NOTIF_ID = 48650
+        const val ACTION_START = "br.com.bezratech.mic.START"
+        const val ACTION_STOP = "br.com.bezratech.mic.STOP"
+        const val ACTION_MUTE = "br.com.bezratech.mic.MUTE"
+        const val ACTION_SETTINGS = "br.com.bezratech.mic.SETTINGS"
+
+        fun start(ctx: Context) = ContextCompat.startForegroundService(ctx, Intent(ctx, MicService::class.java).setAction(ACTION_START))
+        fun send(ctx: Context, action: String) {
+            if (MicState.ui.value.phase != Phase.OFF) ctx.startService(Intent(ctx, MicService::class.java).setAction(action))
+        }
+    }
+}

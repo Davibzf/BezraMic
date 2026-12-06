@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bezra Mic</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- barra de título própria -->
+  <header class="titlebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <img src="img/bezratech-symbol.png" alt="" class="brand-symbol" draggable="false" />
+      <span class="brand-name" data-tauri-drag-region>Bezra Mic</span>
+      <span class="brand-sep" data-tauri-drag-region>•</span>
+      <span class="eyebrow" data-tauri-drag-region>Celular como microfone</span>
+    </div>
+    <div class="win-actions">
+      <button class="icon-btn" id="btn-theme" title="Alternar tema" aria-label="Alternar tema"><svg><use href="#i-moon"/></svg></button>
+      <button class="icon-btn" id="btn-settings" title="Ajustes" aria-label="Ajustes"><svg><use href="#i-settings"/></svg></button>
+      <span class="win-divider"></span>
+      <button class="icon-btn" id="btn-min" title="Minimizar" aria-label="Minimizar"><svg><use href="#i-minus"/></svg></button>
+      <button class="icon-btn close" id="btn-close" title="Fechar para a bandeja" aria-label="Fechar"><svg><use href="#i-x"/></svg></button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ================= coluna de conexão ================= -->
+    <section class="col-left">
+      <div class="card connect-card">
+        <div class="card-head">
+          <span class="eyebrow index">01 · Conexão</span>
+          <div class="segmented" role="tablist" id="tabs">
+            <button role="tab" data-tab="wifi" class="active"><svg><use href="#i-wifi"/></svg>Wi-Fi</button>
+            <button role="tab" data-tab="usb"><svg><use href="#i-usb"/></svg>Cabo USB</button>
+          </div>
+        </div>
+
+        <!-- Wi-Fi -->
+        <div class="tab-panel" data-panel="wifi">
+          <div class="list-head">
+            <h3>Celulares na rede</h3>
+            <span class="scan" id="scan-indicator"><i></i>procurando</span>
+          </div>
+          <ul class="device-list" id="discovered"></ul>
+          <div class="empty" id="discovered-empty">
+            <div class="radar"><span></span><span></span><svg><use href="#i-phone"/></svg></div>
+            <p>Abra o <strong>Bezra Mic</strong> no celular e toque em <strong>Ativar</strong>.<br/>Ele aparece aqui sozinho quando estiver na mesma rede.</p>
+          </div>
+
+          <div class="divider"><span>ou digite o que aparece no celular</span></div>
+          <form class="manual" id="manual-form" autocomplete="off">
+            <label class="field">
+              <span>IP do celular</span>
+              <input id="manual-ip" class="mono" placeholder="192.168.0.12" inputmode="decimal" spellcheck="false" />
+            </label>
+            <label class="field pin-field">
+              <span>PIN</span>
+              <input id="manual-pin" class="mono" placeholder="000000" inputmode="numeric" maxlength="7" />
+            </label>
+            <button class="btn primary" type="submit" id="manual-go">Conectar<svg><use href="#i-arrow"/></svg></button>
+          </form>
+        </div>
+
+        <!-- USB -->
+        <div class="tab-panel hidden" data-panel="usb">
+          <div class="list-head">
+            <h3>Celulares no cabo</h3>
+            <button class="btn ghost sm" id="usb-refresh"><svg><use href="#i-refresh"/></svg>Atualizar</button>
+          </div>
+          <ul class="device-list" id="usb-list"></ul>
+          <div class="empty" id="usb-empty">
+            <div class="radar still"><svg><use href="#i-usb"/></svg></div>
+            <p id="usb-empty-text">Conecte o celular no cabo USB.</p>
+          </div>
+          <ol class="steps">
+            <li><b>1</b><span>No celular, ative <strong>Opções do desenvolvedor → Depuração USB</strong> <em>(toque 7× em “Número da versão” para liberar).</em></span></li>
+            <li><b>2</b><span>Conecte o cabo e toque em <strong>Permitir</strong> na janela que aparecer no celular.</span></li>
+            <li><b>3</b><span>Toque em <strong>Ativar</strong> no app do celular e clique em <strong>Conectar</strong> aqui.</span></li>
+          </ol>
+          <p class="hint">Sem depuração? Ative a <strong>Ancoragem USB</strong> no celular: o cabo vira uma rede e ele aparece na aba Wi-Fi.</p>
+        </div>
+      </div>
+
+      <div class="card saved-card" id="saved-card">
+        <div class="card-head">
+          <span class="eyebrow index">02 · Pareados</span>
+        </div>
+        <ul class="saved-list" id="saved-list"></ul>
+      </div>
+    </section>
+
+    <!-- ================= coluna de áudio ================= -->
+    <section class="col-right">
+      <div class="hero" id="hero" data-status="idle">
+        <div class="hero-top">
+          <div class="hero-info">
+            <span class="pill" id="status-pill"><i></i><span id="status-text">Desconectado</span></span>
+            <h1 id="hero-title">Nenhum celular conectado</h1>
+            <p class="hero-sub" id="hero-sub">Escolha um celular ao lado para começar.</p>
+          </div>
+          <div class="hero-actions">
+            <button class="mute-btn" id="btn-mute" aria-pressed="false" title="Silenciar (Ctrl+Shift+M)">
+              <svg class="on"><use href="#i-mic"/></svg>
+              <svg class="off"><use href="#i-mic-off"/></svg>
+            </button>
+            <button class="btn ghost-dark sm" id="btn-disconnect">Desconectar</button>
+          </div>
+        </div>
+
+        <div class="viz">
+          <canvas id="wave"></canvas>
+          <div class="viz-overlay" id="viz-overlay"></div>
+        </div>
+
+        <div class="vu">
+          <div class="vu-track"><div class="vu-fill" id="vu-fill"></div><div class="vu-peak" id="vu-peak"></div></div>
+          <div class="vu-scale mono"><span>-60</span><span>-40</span><span>-24</span><span>-12</span><span>-6</span><span>0 dB</span></div>
+        </div>
+
+        <dl class="stats mono">
+          <div><dt>Latência</dt><dd id="st-lat">—</dd></div>
+          <div><dt>Rede</dt><dd id="st-rtt">—</dd></div>
+          <div><dt>Jitter</dt><dd id="st-jit">—</dd></div>
+          <div><dt>Buffer</dt><dd id="st-buf">—</dd></div>
+          <div><dt>Perda</dt><dd id="st-loss">—</dd></div>
+          <div><dt>Taxa</dt><dd id="st-rate">—</dd></div>
+        </dl>
+      </div>
+
+      <div class="card output-card">
+        <div class="card-head">
+          <span class="eyebrow index">03 · Microfone virtual</span>
+          <span class="badge" id="out-badge">—</span>
+        </div>
+        <div class="callout hidden" id="cable-callout">
+          <div>
+            <strong id="cable-title">Falta o driver de microfone virtual</strong>
+            <p id="cable-text">Para o Windows enxergar o celular como microfone, instale o <b>VB-CABLE</b> (gratuito, 1 minuto) e reinicie o Bezra Mic.</p>
+          </div>
+          <button class="btn primary sm" id="cable-action">Baixar VB-CABLE<span class="ext">↗</span></button>
+        </div>
+        <div class="out-row">
+          <label class="field grow">
+            <span>Enviar o áudio para</span>
+            <div class="select"><select id="out-select"></select></div>
+          </label>
+        </div>
+        <p class="hint" id="out-hint">Nos seus apps (Discord, OBS, Meet, Zoom…), escolha <b>CABLE Output</b> como microfone.</p>
+        <div class="controls">
+        <div class="ctrl">
+          <div class="ctrl-head"><span class="eyebrow">Ganho</span><span class="mono val" id="gain-val">0 dB</span></div>
+          <input type="range" id="gain" min="-24" max="24" step="0.5" value="0" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-head"><span class="eyebrow">Latência</span><span class="mono val" id="lat-val"></span></div>
+          <div class="segmented small" id="latency">
+            <button data-v="ultra">Mínima</button>
+            <button data-v="balanced">Padrão</button>
+            <button data-v="stable">Estável</button>
+          </div>
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-head">
+            <span class="eyebrow">Ouvir retorno</span>
+            <label class="switch"><input type="checkbox" id="mon-toggle" /><i></i></label>
+          </div>
+          <div class="select small"><select id="mon-select"></select></div>
+        </div>
+      </div>
+      </div>
+
+    </section>
+  </main>
+
+  <!-- modal de PIN -->
+  <div class="modal hidden" id="pin-modal" role="dialog" aria-modal="true" aria-labelledby="pin-title">
+    <div class="modal-card">
+      <span class="eyebrow index">Pareamento</span>
+      <h2 id="pin-title">Digite o PIN do celular</h2>
+      <p class="muted" id="pin-desc">Ele aparece na tela do Bezra Mic no celular. Só é pedido na primeira vez.</p>
+      <div class="pin-boxes" id="pin-boxes">
+        <input maxlength="1" inputmode="numeric" /><input maxlength="1" inputmode="numeric" /><input maxlength="1" inputmode="numeric" />
+        <span class="pin-gap"></span>
+        <input maxlength="1" inputmode="numeric" /><input maxlength="1" inputmode="numeric" /><input maxlength="1" inputmode="numeric" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn ghost" id="pin-cancel">Cancelar</button>
+        <button class="btn primary" id="pin-ok">Conectar<svg><use href="#i-arrow"/></svg></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ajustes -->
+  <div class="modal hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-card wide">
+      <div class="modal-title-row">
+        <div>
+          <span class="eyebrow index">Ajustes</span>
+          <h2 id="settings-title">Preferências</h2>
+        </div>
+        <button class="icon-btn" id="settings-close" aria-label="Fechar"><svg><use href="#i-x"/></svg></button>
+      </div>
+      <div class="pref-list">
+        <label class="pref"><div><strong>Reconectar sozinho</strong><span>Se o Wi-Fi oscilar ou o cabo soltar, volta a conectar automaticamente.</span></div><span class="switch"><input type="checkbox" data-pref="autoReconnect" /><i></i></span></label>
+        <label class="pref"><div><strong>Conectar ao abrir</strong><span>Conecta ao último celular pareado assim que ele aparecer.</span></div><span class="switch"><input type="checkbox" data-pref="connectOnStart" /><i></i></span></label>
+        <label class="pref"><div><strong>Iniciar minimizado</strong><span>Abre direto na bandeja do sistema.</span></div><span class="switch"><input type="checkbox" data-pref="startMinimized" /><i></i></span></label>
+        <label class="pref"><div><strong>Fechar para a bandeja</strong><span>O X esconde a janela e o microfone continua funcionando.</span></div><span class="switch"><input type="checkbox" data-pref="closeToTray" /><i></i></span></label>
+        <div class="pref static"><div><strong>Atalho de mudo</strong><span>Funciona em qualquer app, mesmo com a janela escondida.</span></div><kbd class="mono" id="shortcut">Ctrl + Shift + M</kbd></div>
+      </div>
+      <div class="about">
+        <img src="img/bezratech-logo-on-dark.png" alt="Bezratech" class="about-logo" />
+        <div class="about-text mono" id="about-text">v1.0.0</div>
+        <div class="about-actions">
+          <button class="btn ghost sm" id="btn-site">bezratech.com.br<span class="ext">↗</span></button>
+          <button class="btn ghost sm danger" id="btn-quit">Sair do app</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <!-- ícones (traço 1,5 px) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14 0M8.5 16.1a6 6 0 0 1 7 0M2 8.8a16 16 0 0 1 20 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></symbol>
+      <symbol id="i-usb" viewBox="0 0 24 24"><path d="M12 2v15M12 2l-2.5 3M12 2l2.5 3M7 9v3l5 3M17 7v4l-5 3"/><circle cx="12" cy="19.5" r="2.5"/><rect x="5.5" y="7" width="3" height="2.2" rx=".4"/><circle cx="17" cy="6" r="1.2"/></symbol>
+      <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18.5h3"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3.5M8.5 21.5h7"/></symbol>
+      <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="M15 9.3V5.5a3 3 0 0 0-5.7-1.3M9 9v2.5a3 3 0 0 0 5 2.2M5 11a7 7 0 0 0 11.7 5.2M19 11a7 7 0 0 1-.6 2.8M12 18v3.5M8.5 21.5h7M3 3l18 18"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.6 4.5L20 16M20 20v-4h-4"/></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+      <symbol id="i-battery" viewBox="0 0 24 24"><rect x="2.5" y="7" width="17" height="10" rx="2"/><path d="M22 10.5v3"/></symbol>
+    </defs>
+  </svg>
+
+  <script src="app.js"></script>
+</body>
+</html>

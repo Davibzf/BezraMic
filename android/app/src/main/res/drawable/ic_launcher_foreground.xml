@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="1024" android:viewportHeight="1024">
+    <group android:scaleX="0.62" android:scaleY="0.62" android:pivotX="512" android:pivotY="512">
+        <path android:strokeWidth="58" android:strokeLineCap="round" android:fillColor="#00000000"
+            android:pathData="M512,206 L512,206 A110,110 0 0 1 622,316 L622,468 A110,110 0 0 1 402,468 L402,316 A110,110 0 0 1 512,206 Z">
+            <aapt:attr name="android:strokeColor">
+                <gradient android:type="linear" android:startX="300" android:startY="200" android:endX="720" android:endY="840">
+                    <item android:offset="0" android:color="#FFE3A58F"/>
+                    <item android:offset="0.55" android:color="#FFCC785C"/>
+                    <item android:offset="1" android:color="#FF9C5038"/>
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path android:strokeWidth="30" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000"
+            android:strokeColor="#E6CC785C" android:pathData="M458,330 L512,300 L566,330 M458,410 L512,380 L566,410"/>
+        <path android:strokeWidth="58" android:strokeLineCap="round" android:fillColor="#00000000"
+            android:pathData="M316,470 L316,500 A196,196 0 0 0 708,500 L708,470 M512,696 L512,800 M410,812 L614,812">
+            <aapt:attr name="android:strokeColor">
+                <gradient android:type="linear" android:startX="300" android:startY="200" android:endX="720" android:endY="840">
+                    <item android:offset="0" android:color="#FFE3A58F"/>
+                    <item android:offset="0.55" android:color="#FFCC785C"/>
+                    <item android:offset="1" android:color="#FF9C5038"/>
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

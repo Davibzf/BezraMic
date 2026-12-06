@@ -1,0 +1,21 @@
+[package]
+name = "bezra-mic-core"
+description = "Bezra Mic: protocolo, transporte e motor de áudio de baixa latência"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+parking_lot = "0.12"
+log = "0.4"
+thiserror = "2"
+if-addrs = "0.13"
+cpal = "0.15"
+rtrb = "0.3"
+
+[dev-dependencies]
+env_logger = "0.11"
