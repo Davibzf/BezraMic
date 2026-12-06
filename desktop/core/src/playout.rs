@@ -261,8 +261,8 @@ impl State {
         match pcm {
             Some(b) if b.len() >= n * 2 => {
                 slot.silent = false;
-                for (o, c) in slot.data.iter_mut().zip(b.chunks_exact(2)) {
-                    *o = i16::from_le_bytes([c[0], c[1]]) as f32 * (1.0 / 32768.0);
+                for (o, c) in slot.data.iter_mut().zip(b.as_chunks::<2>().0) {
+                    *o = i16::from_le_bytes(*c) as f32 * (1.0 / 32768.0);
                 }
             }
             _ => slot.silent = true,

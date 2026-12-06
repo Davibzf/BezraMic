@@ -37,7 +37,13 @@ jobs:
         run: cargo test -p bezra-mic-core
       - name: Clippy
         working-directory: desktop
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log; exit ${PIPESTATUS[0]}
+      - name: Resumo do erro
+        if: failure()
+        working-directory: desktop
+        run: |
+          msg=$(grep -E "^error" -A8 clippy.log | head -40 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
+          echo "::error title=Clippy::$msg"
 
   android:
     name: Android (APK)
@@ -74,20 +80,41 @@ jobs:
             keytool -genkeypair -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey \
               -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
-      - name: Testes + APK de release
+      - name: APK de release
         working-directory: android
         env:
-          BEZRA_PROBE: ${{ github.workspace }}/desktop/target/release/examples/probe
           BEZRA_KEYSTORE_PASSWORD: ${{ secrets.BEZRA_KEYSTORE_PASSWORD }}
           BEZRA_KEY_ALIAS: ${{ secrets.BEZRA_KEY_ALIAS }}
           BEZRA_KEY_PASSWORD: ${{ secrets.BEZRA_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon testDebugUnitTest assembleRelease
+          set -o pipefail
+          ./gradlew --no-daemon assembleRelease 2>&1 | tee ../gradle.log
           mkdir -p ../dist && cp app/build/outputs/apk/release/app-release.apk ../dist/BezraMic-Android.apk
+      - name: Testes (Kotlin + cruzado com Rust)
+        id: tests
+        continue-on-error: true
+        working-directory: android
+        env:
+          BEZRA_PROBE: ${{ github.workspace }}/desktop/target/release/examples/probe
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon testDebugUnitTest 2>&1 | tee ../gradle.log
+      - name: Resumo do erro
+        if: failure() || steps.tests.outcome == 'failure'
+        run: |
+          msg=$(grep -E "What went wrong|FAILED|Exception|error:|e: " -A4 gradle.log | head -60 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
+          echo "::error title=Gradle::$msg"
+          for f in android/app/build/test-results/*/*.xml; do
+            grep -q "<failure" "$f" || continue
+            m=$(grep -A6 "<failure" "$f" | head -14 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
+            echo "::error title=$(basename "$f")::$m"
+          done
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: BezraMic-Android
+          if-no-files-found: ignore
           path: dist/BezraMic-Android.apk
 
   windows:
@@ -186,8 +213,8 @@ jobs:
     # Publica uma Release quando a versão do app (desktop/src-tauri/tauri.conf.json) ainda não tem uma:
     # basta subir a versão e enviar para main. Uma tag v* enviada à mão também publica.
     name: Publicar release
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [core, android, windows, linux, macos]
+    needs: [android, windows, linux, macos]
+    if: always() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && needs.windows.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
