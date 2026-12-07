@@ -28,6 +28,9 @@ fn main() {
     let mut last_rx = 0u64;
     let mut stalls = 0;
     let mut next_report = 5.0;
+    // alterna o mudo pelo PC a cada 10 s: no celular isso passa pela thread principal
+    let (mut want_muted, mut phone_muted, mut mute_flips, mut mute_acks) = (false, false, 0, 0);
+    let mut next_mute = 10.0;
     while t0.elapsed() < Duration::from_secs(secs) {
         while let Ok(ev) = rx.try_recv() {
             let t = t0.elapsed().as_secs_f32();
@@ -40,7 +43,12 @@ fn main() {
                     drops += 1;
                     println!("[{t:6.2}s] QUEDA: {ev:?}")
                 }
-                SessionEvent::PhoneState(_) => {}
+                SessionEvent::PhoneState(st) => {
+                    if st.muted != phone_muted {
+                        phone_muted = st.muted;
+                        mute_acks += 1;
+                    }
+                }
                 other => println!("[{t:6.2}s] {other:?}"),
             }
         }
@@ -51,6 +59,12 @@ fn main() {
             std::thread::sleep(Duration::from_millis(1));
         }
         let el = t0.elapsed().as_secs_f64();
+        if connected && el >= next_mute {
+            next_mute += 10.0;
+            want_muted = !want_muted;
+            mute_flips += 1;
+            s.set_mute(want_muted);
+        }
         if el >= next_report {
             next_report += 5.0;
             let r = p.stats.received.load(Relaxed);
@@ -63,8 +77,8 @@ fn main() {
     }
     let r = p.stats.received.load(Relaxed);
     s.stop();
-    println!("RESUMO: conectou={connected} quedas={drops} quadros={r} paradas={stalls}");
-    if !connected || drops > 0 || stalls > 0 || (r as f64) < (secs as f64 - 5.0) * 50.0 {
+    println!("RESUMO: conectou={connected} quedas={drops} quadros={r} paradas={stalls} mudo={mute_acks}/{mute_flips}");
+    if !connected || drops > 0 || stalls > 0 || mute_acks + 1 < mute_flips || (r as f64) < (secs as f64 - 5.0) * 50.0 {
         std::process::exit(1);
     }
     println!("OK");

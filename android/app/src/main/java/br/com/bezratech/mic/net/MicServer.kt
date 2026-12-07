@@ -15,6 +15,7 @@ import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.util.ArrayDeque
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -235,6 +236,7 @@ class MicServer(
             if (!s.closed) reason = "Conexão perdida (${e.javaClass.simpleName}: ${e.message})"
         }
         val closedByUs = s.closed
+        Log.i("BezraMic", "sessão encerrada: ${if (closedByUs) "pelo celular (${s.closeReason})" else reason}")
         s.close(null)
         synchronized(this) { if (active === s) active = null }
         listener.onClientDisconnected(if (closedByUs) s.closeReason ?: reason else reason)
@@ -322,14 +324,30 @@ class ClientSession(
                 synchronized(writeLock) { out.write(b, 0, len) }
                 pool.offer(b)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("BezraMic", "envio TCP falhou: ${e.javaClass.simpleName}: ${e.message}")
             close(null)
         }
     }
 
+    /**
+     * Mensagens de controle saem sempre por uma thread própria, em ordem. Quem chama pode estar
+     * na thread principal (mudo, ajustes, estado periódico), e o Android proíbe rede nela
+     * (NetworkOnMainThreadException), o que derrubava a conexão logo depois de conectar.
+     */
+    private val control = Executors.newSingleThreadExecutor { r -> Thread(r, "bzmic-control").apply { isDaemon = true } }
+
     fun sendControl(bytes: ByteArray) {
         if (closed) return
-        try { synchronized(writeLock) { out.write(bytes); out.flush() } } catch (_: Exception) { close(null) }
+        runCatching { control.execute { writeControl(bytes) } }
+    }
+
+    private fun writeControl(bytes: ByteArray) {
+        if (closed) return
+        try { synchronized(writeLock) { out.write(bytes); out.flush() } } catch (e: Exception) {
+            Log.w("BezraMic", "envio de controle falhou: ${e.javaClass.simpleName}: ${e.message}")
+            close(null)
+        }
     }
 
     fun close(reason: String?, code: Int = Protocol.BYE_NORMAL) {
@@ -339,11 +357,15 @@ class ClientSession(
         // Encerramento ordenado: BYE, depois FIN (shutdownOutput), e só então fecha. Fechar direto
         // com dados não lidos faz o Android mandar RST, e o Windows descarta o BYE: o PC só via
         // "o celular encerrou a conexão", sem o motivo.
-        runCatching { synchronized(writeLock) { out.write(Protocol.bye(code)); out.flush() } }
-        runCatching { socket.shutdownOutput() }
-        Thread({
+        // Também fora da thread de quem chamou (pode ser a principal), depois das mensagens na fila.
+        val finish = Runnable {
+            runCatching { synchronized(writeLock) { out.write(Protocol.bye(code)); out.flush() } }
+            runCatching { socket.shutdownOutput() }
             runCatching { Thread.sleep(400) }
             runCatching { socket.close() }
-        }, "bzmic-close").apply { isDaemon = true; start() }
+        }
+        val queued = runCatching { control.execute(finish) }.isSuccess
+        control.shutdown()
+        if (!queued) Thread(finish, "bzmic-close").apply { isDaemon = true; start() }
     }
 }
