@@ -1,0 +1,5 @@
+Nesta pasta o build de Windows coloca a câmera virtual Bezra Cam
+(bezra-cam-x64.dll e bezra-cam-x86.dll), compilada a partir de desktop/vcam/softcam
+pelo workflow do GitHub Actions. O instalador copia estes arquivos para
+resources\vcam\ e os registra no Windows (regsvr32, com permissão de administrador).
+Em builds locais sem as DLLs, a câmera virtual fica indisponível.
