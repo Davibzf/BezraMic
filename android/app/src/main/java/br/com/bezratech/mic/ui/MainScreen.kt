@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -77,6 +78,7 @@ import br.com.bezratech.mic.state.UiState
 import br.com.bezratech.mic.ui.theme.Bz
 import br.com.bezratech.mic.ui.theme.BzType
 import br.com.bezratech.mic.ui.theme.Mono
+import br.com.bezratech.mic.update.Updater
 import kotlin.math.roundToInt
 
 data class Actions(
@@ -84,10 +86,13 @@ data class Actions(
     val toggleMute: () -> Unit,
     val newPin: () -> Unit,
     val updateSettings: (MicSettings) -> Unit,
+    val startUpdate: () -> Unit = {},
+    val allowUpdates: () -> Unit = {},
+    val openDownloadPage: () -> Unit = {},
 )
 
 @Composable
-fun MainScreen(ui: UiState, level: Float, settings: MicSettings, actions: Actions) {
+fun MainScreen(ui: UiState, level: Float, settings: MicSettings, actions: Actions, update: Updater.State = Updater.State()) {
     Column(
         Modifier
             .fillMaxSize()
@@ -99,6 +104,9 @@ fun MainScreen(ui: UiState, level: Float, settings: MicSettings, actions: Action
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Header()
+        AnimatedVisibility(update.stage != Updater.Stage.IDLE, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
+            UpdateCard(update, actions)
+        }
         Hero(ui, level, actions)
         AnimatedVisibility(ui.error != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
             ErrorBanner(ui.error ?: "", ui.lockedSeconds)
@@ -283,6 +291,58 @@ private fun PillButton(text: String, primary: Boolean, icon: ImageVector? = null
             Spacer(Modifier.width(8.dp))
         }
         Text(text, style = BzType.label, color = if (primary) Color.White else Bz.Cream50)
+    }
+}
+
+// ----------------------------------------------------------------- atualização
+
+@Composable
+private fun UpdateCard(u: Updater.State, actions: Actions) {
+    val (title, text, button) = when (u.stage) {
+        Updater.Stage.AVAILABLE -> Triple("Nova versão ${u.version}", "Atualize em um toque, sem sair do app.", "Atualizar")
+        Updater.Stage.DOWNLOADING -> Triple("Baixando ${u.version}…", "${(u.progress * 100).roundToInt()}%", null)
+        Updater.Stage.NEEDS_PERMISSION -> Triple(
+            "Falta uma permissão",
+            "Na próxima tela, ative \"Permitir desta fonte\" e volte. Só é pedido uma vez.",
+            "Permitir",
+        )
+        Updater.Stage.INSTALLING -> Triple("Instalando ${u.version}…", "Confirme na janela do Android. Depois, toque na notificação para abrir a versão nova.", null)
+        Updater.Stage.NEEDS_REINSTALL -> Triple(
+            "Atualização ${u.version}: reinstalação única",
+            "Esta versão do app foi assinada com uma chave antiga. Desinstale o Bezra Mic e instale o arquivo baixado. Depois disso, as próximas atualizações serão por aqui.",
+            "Baixar",
+        )
+        Updater.Stage.ERROR -> Triple("Falha na atualização", u.message ?: "", "Tentar de novo")
+        Updater.Stage.IDLE -> Triple("", "", null)
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Bz.Coral600.copy(alpha = .1f))
+            .border(1.dp, Bz.Coral600.copy(alpha = .35f), RoundedCornerShape(14.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = BzType.label, color = Bz.Cream50)
+                Text(text, style = BzType.bodySm, color = Bz.Stone300)
+            }
+            if (button != null) {
+                Spacer(Modifier.width(12.dp))
+                PillButton(button, primary = true, onClick = when (u.stage) {
+                    Updater.Stage.NEEDS_PERMISSION -> actions.allowUpdates
+                    Updater.Stage.NEEDS_REINSTALL -> actions.openDownloadPage
+                    else -> actions.startUpdate
+                })
+            }
+        }
+        if (u.stage == Updater.Stage.DOWNLOADING) {
+            Box(Modifier.fillMaxWidth().height(5.dp).clip(CircleShape).background(Bz.Border)) {
+                Box(Modifier.fillMaxWidth(u.progress.coerceIn(0f, 1f)).fillMaxHeight().background(Bz.Coral600))
+            }
+        }
     }
 }
 

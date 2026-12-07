@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Só na versão de testes (debug): aceita certificados instalados pelo usuário, para testar
+     a atualização atrás de proxies com inspeção de HTTPS. A versão publicada usa a de src/main. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>

@@ -24,6 +24,16 @@
     </div>
   </header>
 
+  <!-- faixa de atualização -->
+  <div class="update-bar hidden" id="update-bar" role="status">
+    <div class="update-text">
+      <strong id="update-title">Nova versão disponível</strong>
+      <span id="update-sub"></span>
+    </div>
+    <div class="update-progress hidden" id="update-progress"><i id="update-fill"></i></div>
+    <button class="btn primary sm" id="update-action">Atualizar agora</button>
+  </div>
+
   <main class="layout">
     <!-- ================= coluna de conexão ================= -->
     <section class="col-left">
@@ -147,6 +157,16 @@
           </label>
         </div>
         <p class="hint" id="out-hint">Nos seus apps (Discord, OBS, Meet, Zoom…), escolha <b>CABLE Output</b> como microfone.</p>
+        <div class="noise">
+          <div class="ctrl-head"><span class="eyebrow">Redução de ruído</span><span class="mono val" id="noise-val"></span></div>
+          <div class="segmented small" id="noise">
+            <button data-v="off">Desligada</button>
+            <button data-v="soft">Suave</button>
+            <button data-v="normal">IA</button>
+            <button data-v="strong">Máxima</button>
+          </div>
+          <p class="hint" id="noise-hint"></p>
+        </div>
         <div class="controls">
         <div class="ctrl">
           <div class="ctrl-head"><span class="eyebrow">Ganho</span><span class="mono val" id="gain-val">0 dB</span></div>

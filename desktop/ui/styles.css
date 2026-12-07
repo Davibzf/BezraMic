@@ -69,6 +69,8 @@ body {
   background: var(--bg);
   color: var(--text-body);
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
   user-select: none;
   -webkit-font-smoothing: antialiased;
   transition: background var(--base) var(--ease), color var(--base) var(--ease);
@@ -117,7 +119,8 @@ strong, b { color: var(--text); font-weight: 600; }
 
 /* ---------------------------------------------------------------- layout */
 .layout {
-  height: calc(100% - 46px);
+  flex: 1 1 auto;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(360px, 400px) 1fr;
   gap: 18px;
@@ -393,6 +396,8 @@ input[type="range"]::-webkit-slider-thumb {
 .callout p { font-size: 13px; color: var(--text-body); }
 .callout b { white-space: nowrap; }
 
+.noise { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.noise .hint { margin: 0; }
 .controls { display: grid; grid-template-columns: 1fr 1.25fr 1fr; gap: 0; margin-top: 16px; border-top: 1px solid var(--border); }
 .ctrl { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px 0; }
 .ctrl:first-child { padding-left: 0; }
@@ -465,3 +470,19 @@ kbd { font-size: 12px; padding: 5px 10px; border-radius: var(--r-sm); background
 }
 
 .viz-overlay.warn { color: var(--warning); font-weight: 600; padding: 0 24px; text-align: center; }
+
+/* ---------- faixa de atualização ---------- */
+.update-bar {
+  display: flex; align-items: center; gap: 14px;
+  flex: none; margin: 6px 20px 0; padding: 10px 14px;
+  border: 1px solid var(--border); border-left: 3px solid var(--coral-600);
+  border-radius: 10px; background: var(--card);
+}
+.update-bar.hidden { display: none; }
+.update-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.update-text strong { font-size: 13.5px; color: var(--text); }
+.update-text span { font-size: 12.5px; color: var(--text-body); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.update-progress { width: 140px; height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.update-progress.hidden { display: none; }
+.update-progress i { display: block; height: 100%; width: 0; background: var(--coral-600); transition: width .2s; }
+.update-bar.error { border-left-color: #d9534f; }

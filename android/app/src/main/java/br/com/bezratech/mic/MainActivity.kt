@@ -1,7 +1,9 @@
 package br.com.bezratech.mic
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -23,6 +25,7 @@ import br.com.bezratech.mic.ui.Actions
 import br.com.bezratech.mic.ui.MainScreen
 import br.com.bezratech.mic.ui.PermissionScreen
 import br.com.bezratech.mic.ui.theme.BezraTheme
+import br.com.bezratech.mic.update.Updater
 
 class MainActivity : ComponentActivity() {
 
@@ -59,6 +62,7 @@ class MainActivity : ComponentActivity() {
                 val ui by MicState.ui.collectAsStateWithLifecycle()
                 val level by MicState.level.collectAsStateWithLifecycle()
                 val settings by MicState.settings.collectAsStateWithLifecycle()
+                val update by Updater.state.collectAsStateWithLifecycle()
                 val s = settings ?: return@BezraTheme
 
                 LaunchedEffect(s.keepScreenOn, ui.phase) {
@@ -85,7 +89,13 @@ class MainActivity : ComponentActivity() {
                                 MicState.saveSettings(this, n)
                                 MicService.send(this, MicService.ACTION_SETTINGS)
                             },
+                            startUpdate = { Updater.start(this) },
+                            allowUpdates = { Updater.openPermission(this) },
+                            openDownloadPage = {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Davibzf/BezraMic/releases/latest/download/BezraMic-Android.apk")))
+                            },
                         ),
+                        update,
                     )
                 }
             }
@@ -95,5 +105,6 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         hasMic = micGranted()
+        Updater.onResume(this)
     }
 }

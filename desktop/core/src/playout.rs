@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use crate::dsp::{NoiseMode, Voice};
+
 /// Capacidade do jitter buffer em quadros (64 × 10 ms = 640 ms).
 const CAP: usize = 64;
 /// Ajuste máximo de velocidade para compensar deriva (±0,5 % ≈ ±9 cents, inaudível em voz).
@@ -154,6 +156,8 @@ struct State {
     gain: f32,
     muted: bool,
     monitor: Option<rtrb::Producer<f32>>,
+    /// Redução de ruído / tratamento de voz, aplicado a cada quadro tirado do buffer.
+    voice: Voice,
 }
 
 impl State {
@@ -187,6 +191,7 @@ impl State {
             gain: 1.0,
             muted: false,
             monitor: None,
+            voice: Voice::new(NoiseMode::Off),
         };
         s.recompute_target();
         s
@@ -366,6 +371,9 @@ impl State {
     fn next_input(&mut self, st: &PlayoutStats) -> f32 {
         if self.cur_pos >= self.fmt.frame_samples {
             self.pop_frame(st);
+            if self.started {
+                self.voice.process(&mut self.cur);
+            }
         }
         let s = self.cur[self.cur_pos];
         self.cur_pos += 1;
@@ -443,7 +451,9 @@ impl Playout {
         let mut s = self.state.lock();
         let (gain, muted, profile, out_rate) = (s.gain, s.muted, s.profile, s.out_rate);
         let monitor = s.monitor.take();
+        let noise = s.voice.mode();
         *s = State::new(fmt, profile);
+        s.voice = Voice::new(noise);
         s.gain = gain;
         s.muted = muted;
         s.out_rate = out_rate;
@@ -474,6 +484,15 @@ impl Playout {
 
     pub fn set_gain_db(&self, db: f32) {
         self.state.lock().gain = 10f32.powf(db.clamp(-30.0, 30.0) / 20.0);
+    }
+
+    /// Nível de redução de ruído (vale na hora, sem reconectar).
+    pub fn set_noise(&self, mode: NoiseMode) {
+        self.state.lock().voice.set_mode(mode);
+    }
+
+    pub fn noise(&self) -> NoiseMode {
+        self.state.lock().voice.mode()
     }
 
     pub fn set_muted(&self, m: bool) {

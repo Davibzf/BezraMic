@@ -24,6 +24,8 @@ pub struct Settings {
     pub monitor_enabled: bool,
     pub gain_db: f32,
     pub latency: String,
+    /// Redução de ruído no PC: off | soft | normal | strong.
+    pub noise: String,
     pub auto_reconnect: bool,
     pub connect_on_start: bool,
     pub start_minimized: bool,
@@ -43,6 +45,7 @@ impl Default for Settings {
             monitor_enabled: false,
             gain_db: 0.0,
             latency: "balanced".into(),
+            noise: "normal".into(),
             auto_reconnect: true,
             connect_on_start: true,
             start_minimized: false,

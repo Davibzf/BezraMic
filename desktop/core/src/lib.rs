@@ -11,6 +11,7 @@
 pub mod adb;
 pub mod auth;
 pub mod discovery;
+pub mod dsp;
 pub mod output;
 pub mod playout;
 pub mod protocol;

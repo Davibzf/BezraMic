@@ -350,6 +350,13 @@ function renderOutput() {
   hint.replaceChildren("Nos seus apps (Discord, OBS, Meet, Zoom, WhatsApp…), escolha ", el("b", { text: micName }), " como microfone.");
 }
 
+const NOISE_HINT = {
+  off: "Áudio original do celular, sem tratamento.",
+  soft: "Tira o ruído de fundo e mantém um pouco do ambiente. Som mais natural.",
+  normal: "A IA remove ventilador, ar-condicionado, trânsito e chiado, preservando a voz.",
+  strong: "Igual à IA e ainda silencia entre as falas: some teclado, cliques e barulhos curtos.",
+};
+
 function renderControls() {
   const g = $("#gain");
   if (document.activeElement !== g) {
@@ -358,6 +365,11 @@ function renderControls() {
   }
   $("#gain-val").textContent = `${S.gainDb > 0 ? "+" : ""}${(+S.gainDb).toFixed(1).replace(".0", "")} dB`;
   $$("#latency button").forEach((b) => b.classList.toggle("active", b.dataset.v === S.latency));
+  const noise = S.noise || "normal";
+  $("#update-action").addEventListener("click", () => api.invoke("install_update").catch((e) => toast(String(e), "error")));
+  $$("#noise button").forEach((b) => b.classList.toggle("active", b.dataset.v === noise));
+  $("#noise-hint").textContent = NOISE_HINT[noise] || "";
+  $("#noise-val").textContent = noise === "off" ? "" : "RNNoise";
 
   const mt = $("#mon-toggle");
   mt.checked = !!S.monitorEnabled;
@@ -389,8 +401,33 @@ function paintRange(r) {
   r.style.setProperty("--p", p + "%");
 }
 
+function renderUpdate() {
+  const u = S.update;
+  const bar = $("#update-bar");
+  bar.classList.toggle("hidden", !u);
+  if (!u) return;
+  bar.classList.toggle("error", u.state === "error");
+  const btn = $("#update-action");
+  const prog = $("#update-progress");
+  prog.classList.toggle("hidden", u.state !== "downloading");
+  $("#update-fill").style.width = Math.round((u.progress || 0) * 100) + "%";
+  const v = "Bezra Mic " + u.version;
+  const t = {
+    available: [v + " disponível", u.inApp ? "Preparando o download…" : "Baixe a versão nova no site.", u.inApp ? "" : "Baixar"],
+    downloading: ["Baixando " + v, Math.round((u.progress || 0) * 100) + "% · você pode continuar usando o app", ""],
+    ready: [v + " pronto para instalar", "Leva poucos segundos. O app fecha, atualiza e abre de novo sozinho.", "Atualizar agora"],
+    installing: ["Instalando " + v + "…", "O app vai reabrir sozinho.", ""],
+    error: ["Falha na atualização", u.message || "", "Tentar de novo"],
+  }[u.state] || [v, "", "Atualizar"];
+  $("#update-title").textContent = t[0];
+  $("#update-sub").textContent = t[1];
+  btn.textContent = t[2];
+  btn.classList.toggle("hidden", !t[2]);
+}
+
 function render() {
   if (!S) return;
+  renderUpdate();
   renderDiscovered();
   renderUsb();
   renderSaved();
@@ -531,6 +568,7 @@ function setupUi() {
   });
   g.addEventListener("dblclick", () => { g.value = 0; g.dispatchEvent(new Event("input")); });
   $$("#latency button").forEach((b) => b.addEventListener("click", () => api.invoke("set_latency", { profile: b.dataset.v })));
+  $$("#noise button").forEach((b) => b.addEventListener("click", () => api.invoke("set_noise", { mode: b.dataset.v })));
   $("#mon-toggle").addEventListener("change", (e) => api.invoke("set_monitor", { enabled: e.target.checked, name: $("#mon-select").value || null }));
   $("#mon-select").addEventListener("change", (e) => api.invoke("set_monitor", { enabled: true, name: e.target.value || null }));
 
@@ -580,7 +618,7 @@ function createDemoBackend() {
     conn: q === "idle" || q === "nocable"
       ? { status: "idle", redundancy: false, attempt: 0 }
       : { status: "connected", deviceName: "Galaxy S24 do Davi", deviceId: "a1", transport: "wifi", address: "192.168.0.14", sampleRate: 48000, frameMs: 10, redundancy: true, attempt: 0 },
-    phoneMuted: false, phoneBattery: 82, muted: false, gainDb: 3, latency: "balanced",
+    phoneMuted: false, phoneBattery: 82, muted: false, gainDb: 3, latency: "balanced", noise: "normal",
     autoReconnect: true, connectOnStart: true, startMinimized: false, closeToTray: true,
     theme: q === "light" ? "light" : "dark", shortcut: "CommandOrControl+Shift+M",
     outputs: q === "nocable" ? ["Alto-falantes (Realtek(R) Audio)", "Fones (WH-1000XM5)"] : ["CABLE Input (VB-Audio Virtual Cable)", "Alto-falantes (Realtek(R) Audio)", "Fones (WH-1000XM5)"],
@@ -595,6 +633,9 @@ function createDemoBackend() {
     saved: q === "nocable" ? [] : [{ id: "a1", name: "Galaxy S24 do Davi", lastAddress: "192.168.0.14", usb: true }],
     usb: { adbFound: true, devices: [{ serial: "R5CT80ABCD", state: "device", model: "SM S921B", saved: true }] },
     platform: "windows", version: "1.0.0", pcName: "DAVI-PC", linuxVirtualMic: false,
+    update: new URLSearchParams(location.search).get("update")
+      ? { state: new URLSearchParams(location.search).get("update"), version: "1.0.4", notes: "", progress: 0.62, message: "sem internet", inApp: true }
+      : null,
   };
   const emit = (ev, p) => (handlers[ev] || []).forEach((h) => h(p));
   let t = 0;
@@ -612,6 +653,7 @@ function createDemoBackend() {
         case "set_muted": st.muted = a.muted; break;
         case "set_gain": st.gainDb = a.db; break;
         case "set_latency": st.latency = a.profile; break;
+        case "set_noise": st.noise = a.mode; break;
         case "set_pref": st[a.key] = a.value; break;
         case "disconnect": st.conn = { status: "idle", attempt: 0 }; break;
         case "set_output": st.outputDevice = a.name; break;

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use bezra_mic_core::adb::{Adb, AdbDevice};
 use bezra_mic_core::auth::normalize_pin;
 use bezra_mic_core::discovery::Discovery;
+use bezra_mic_core::dsp::NoiseMode;
 use bezra_mic_core::output::{self, AudioEngine, OutputInfo};
 use bezra_mic_core::playout::{LatencyProfile, Playout, StreamFormat};
 use bezra_mic_core::protocol::{FailReason, PhoneState, Transport, TCP_PORT};
@@ -58,6 +59,20 @@ pub struct ConnView {
     pub phone_notice: Option<String>,
     /// 1 = atenção, 2 = erro
     pub phone_notice_level: u8,
+}
+
+/// Atualização do app (aparece como faixa no topo da janela).
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateView {
+    /// available | downloading | ready | installing | error
+    pub state: String,
+    pub version: String,
+    pub notes: String,
+    pub progress: f32,
+    pub message: Option<String>,
+    /// Instala pelo próprio app (Windows); nos outros sistemas abre a página de download.
+    pub in_app: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
@@ -121,6 +136,7 @@ pub struct Snapshot {
     pub muted: bool,
     pub gain_db: f32,
     pub latency: String,
+    pub noise: String,
     pub auto_reconnect: bool,
     pub connect_on_start: bool,
     pub start_minimized: bool,
@@ -145,6 +161,8 @@ pub struct Snapshot {
     pub linux_virtual_mic: bool,
     /// Windows: instalação do microfone virtual em andamento.
     pub vmic_installing: bool,
+    pub update: Option<UpdateView>,
+    pub app_version: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +204,8 @@ struct Inner {
     /// Motivo da última queda (mostrado enquanto reconecta).
     last_reason: Option<String>,
     vmic_installing: bool,
+    update: Option<UpdateView>,
+    update_file: Option<PathBuf>,
     outputs: Vec<String>,
     usb: UsbView,
     last_net: (Instant, u64),
@@ -281,6 +301,7 @@ impl Engine {
             LatencyProfile::from_name(&settings.latency),
         ));
         playout.set_gain_db(settings.gain_db);
+        playout.set_noise(NoiseMode::from_name(&settings.noise));
         let audio = AudioEngine::start(playout.clone());
         let discovery = Discovery::start().map_err(|e| log::error!("descoberta indisponível: {e}")).ok();
         let adb = Adb::locate(resource_dir.as_deref());
@@ -308,6 +329,8 @@ impl Engine {
                 flaps: 0,
                 last_reason: None,
                 vmic_installing: false,
+                update: None,
+                update_file: None,
                 outputs,
                 usb: UsbView::default(),
                 last_net: (Instant::now(), 0),
@@ -327,7 +350,124 @@ impl Engine {
         engine.apply_outputs();
         let e2 = engine.clone();
         thread::Builder::new().name("bzmic-supervisor".into()).spawn(move || e2.supervise()).expect("supervisor");
+        let e3 = engine.clone();
+        thread::Builder::new().name("bzmic-update".into()).spawn(move || e3.update_loop()).expect("update");
         engine
+    }
+
+    // ------------------------------------------------------------ atualização
+
+    /// Confere novas versões 10 s depois de abrir e a cada 6 h. No Windows já baixa o
+    /// instalador em segundo plano, para a atualização ser um clique só.
+    fn update_loop(self: Arc<Self>) {
+        thread::sleep(Duration::from_secs(10));
+        loop {
+            self.check_update_once();
+            thread::sleep(Duration::from_secs(6 * 3600));
+        }
+    }
+
+    fn set_update(&self, f: impl FnOnce(&mut UpdateView)) {
+        let mut g = self.inner.lock();
+        if let Some(u) = g.update.as_mut() {
+            f(u);
+        }
+        drop(g);
+        self.schedule_emit();
+    }
+
+    fn check_update_once(&self) {
+        {
+            let g = self.inner.lock();
+            if matches!(g.update.as_ref().map(|u| u.state.as_str()), Some("downloading" | "ready" | "installing")) {
+                return;
+            }
+        }
+        let rel = match crate::updater::check() {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err(e) => {
+                log::info!("atualização: {e}");
+                return;
+            }
+        };
+        log::info!("atualização disponível: {}", rel.version);
+        let in_app = cfg!(windows) && rel.asset.is_some();
+        {
+            let mut g = self.inner.lock();
+            g.update = Some(UpdateView {
+                state: "available".into(),
+                version: rel.version.clone(),
+                notes: rel.notes.clone(),
+                progress: 0.0,
+                message: None,
+                in_app,
+            });
+        }
+        self.schedule_emit();
+        if !in_app {
+            return;
+        }
+        let asset = rel.asset.expect("asset");
+        self.set_update(|u| u.state = "downloading".into());
+        let dir = std::env::temp_dir().join("BezraMic-update");
+        match crate::updater::download(&asset, &dir, |p| self.set_update(|u| u.progress = p)) {
+            Ok(path) => {
+                self.inner.lock().update_file = Some(path);
+                self.set_update(|u| {
+                    u.state = "ready".into();
+                    u.progress = 1.0;
+                });
+            }
+            Err(e) => {
+                log::warn!("atualização: {e}");
+                self.set_update(|u| {
+                    u.state = "error".into();
+                    u.message = Some(format!("Não consegui baixar a atualização: {e}"));
+                });
+            }
+        }
+    }
+
+    /// Botão "Atualizar agora". Windows: instala por cima e reabre o app. Outros sistemas:
+    /// abre a página de download.
+    pub fn install_update(&self) -> Result<(), String> {
+        let (file, state) = {
+            let g = self.inner.lock();
+            (g.update_file.clone(), g.update.as_ref().map(|u| u.state.clone()))
+        };
+        match (state.as_deref(), file) {
+            (Some("ready"), Some(path)) => {
+                self.set_update(|u| u.state = "installing".into());
+                log::info!("instalando atualização: {}", path.display());
+                if let Err(e) = crate::updater::launch_installer(&path) {
+                    self.set_update(|u| {
+                        u.state = "error".into();
+                        u.message = Some(e.clone());
+                    });
+                    return Err(e);
+                }
+                // o instalador precisa do app fechado; ele reabre o Bezra Mic ao terminar
+                let app = self.app.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(400));
+                    crate::quit(&app);
+                });
+                Ok(())
+            }
+            (Some("error"), _) => {
+                // tenta de novo
+                self.inner.lock().update = None;
+                let me = self.app.state::<Arc<Engine>>().inner().clone();
+                thread::spawn(move || me.check_update_once());
+                Ok(())
+            }
+            (Some("downloading"), _) => Err("A atualização ainda está sendo baixada.".into()),
+            _ => {
+                use tauri_plugin_opener::OpenerExt;
+                self.app.opener().open_url(crate::updater::RELEASES_PAGE, None::<&str>).map_err(|e| e.to_string())
+            }
+        }
     }
 
     // ------------------------------------------------------------ saídas
@@ -382,6 +522,16 @@ impl Engine {
         let mut g = self.inner.lock();
         g.settings.gain_db = db;
         g.settings.save(&self.settings_path);
+    }
+
+    pub fn set_noise(&self, mode: String) {
+        let m = NoiseMode::from_name(&mode);
+        self.playout.set_noise(m);
+        let mut g = self.inner.lock();
+        g.settings.noise = m.name().into();
+        g.settings.save(&self.settings_path);
+        drop(g);
+        self.schedule_emit();
     }
 
     pub fn set_latency(&self, profile: String) {
@@ -665,6 +815,7 @@ impl Engine {
             muted: g.muted,
             gain_db: s.gain_db,
             latency: s.latency.clone(),
+            noise: s.noise.clone(),
             auto_reconnect: s.auto_reconnect,
             connect_on_start: s.connect_on_start,
             start_minimized: s.start_minimized,
@@ -692,6 +843,8 @@ impl Engine {
             pc_name: self.pc_name.clone(),
             linux_virtual_mic: linux_vm,
             vmic_installing: g.vmic_installing,
+            update: g.update.clone(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
         }
     }
 

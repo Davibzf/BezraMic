@@ -1,5 +1,6 @@
 mod engine;
 mod settings;
+mod updater;
 mod vmic;
 
 use std::sync::Arc;
@@ -60,6 +61,16 @@ fn set_muted(e: Eng, muted: bool) {
 #[tauri::command]
 fn set_latency(e: Eng, profile: String) {
     e.set_latency(profile)
+}
+
+#[tauri::command]
+async fn install_update(e: Eng<'_>) -> Result<(), String> {
+    e.install_update()
+}
+
+#[tauri::command]
+fn set_noise(e: Eng, mode: String) {
+    e.set_noise(mode)
 }
 
 #[tauri::command]
@@ -148,7 +159,7 @@ fn quit_app(app: AppHandle) {
     quit(&app)
 }
 
-fn quit(app: &AppHandle) {
+pub(crate) fn quit(app: &AppHandle) {
     if let Some(e) = app.try_state::<Arc<Engine>>() {
         e.shutdown();
     }
@@ -260,6 +271,8 @@ pub fn run() {
             set_gain,
             set_muted,
             set_latency,
+            set_noise,
+            install_update,
             set_pref,
             forget_device,
             create_virtual_mic,

@@ -62,12 +62,40 @@ Bezra Mic o baixa do site oficial na hora de instalar (`desktop/src-tauri/resour
 * **Ocultação de perdas** com continuidade de forma de onda e crossfade, nada de “cliques”.
 * **Captura com prioridade de áudio** e zero alocação no laço quente, nos dois lados.
 
+## Redução de ruído
+
+Feita no PC, depois do jitter buffer, com rede neural **RNNoise** (porta em Rust `nnnoiseless`), no mesmo quadro
+de 10 ms do protocolo. O celular continua mandando o áudio original. Quatro níveis, que mudam na hora:
+
+| Nível | O que faz |
+|---|---|
+| Desligada | áudio original |
+| Suave | filtro de graves (80 Hz) + IA misturada com 25 % do original, alinhado: tira o ruído e mantém o ambiente |
+| **IA** (padrão) | filtro de graves + RNNoise completo: ventilador, ar-condicionado, trânsito, chiado |
+| Máxima | IA + portão guiado pela detecção de voz: silencia entre as falas (teclado, cliques) |
+
+## Atualizações
+
+Os dois apps se atualizam sozinhos a partir da última Release do GitHub:
+
+* **PC (Windows):** confere ao abrir e a cada 6 h, baixa o instalador em segundo plano (só HTTPS do GitHub, confere
+  tamanho e SHA-256) e mostra a faixa “Atualizar agora”: o app fecha, instala em modo passivo e reabre.
+  Linux e macOS: a faixa leva à página de download.
+* **Android:** mostra o cartão “Nova versão”, baixa o APK, confere SHA-256 e se a assinatura é a mesma do app
+  instalado, e pede ao Android para instalar por cima (o usuário só confirma; na primeira vez o Android pede para
+  permitir instalações pelo Bezra Mic).
+
+Para o APK ter sempre a mesma assinatura, cadastre o secret **`BEZRA_KEYSTORE_B64`** (o keystore em base64) em
+*Settings → Secrets and variables → Actions*. Senhas padrão `android` e alias `bezramic`; se o seu keystore usar
+outros, cadastre também `BEZRA_KEYSTORE_PASSWORD`, `BEZRA_KEY_ALIAS` e `BEZRA_KEY_PASSWORD`. Sem o secret, cada build
+usa uma chave temporária e a atualização no celular exige reinstalar.
+
 ## Recursos
 
 **PC** — descoberta automática · pareamento por PIN com reconexão automática · troca de IP transparente ·
 mudo global (**Ctrl+Shift+M**, funciona com a janela escondida) · bandeja do sistema · retorno (ouvir a si mesmo) ·
 ganho · medidor de nível e forma de onda ao vivo · estatísticas (latência, RTT, jitter, buffer, perda, taxa) ·
-tema escuro e claro · instância única · inicia minimizado (opcional).
+redução de ruído por IA (4 níveis) · atualização automática · tema escuro e claro · instância única · inicia minimizado (opcional).
 
 **Android** — serviço em primeiro plano (funciona com a tela apagada) · microfone ligado só durante a
 transmissão · 4 modos de captura (Voz natural, Estúdio sem processamento, Chamada com cancelamento de eco, Ambiente) ·
