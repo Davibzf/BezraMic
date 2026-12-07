@@ -19,9 +19,11 @@ $Clsid = '{4D4E7DB2-F31B-466F-AE5A-D6B930FB4128}'
 $Work = Join-Path $env:RUNNER_TEMP 'bezra-cam-test'
 New-Item -ItemType Directory -Force $Work | Out-Null
 $script:failures = @()
+$script:summary = New-Object System.Collections.Generic.List[string]
 
 function Esc([string] $s) { $s -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A' }
-function Note([string] $title, [string] $msg) { Write-Output "::notice title=$title::$(Esc $msg)" }
+# O GitHub guarda só 10 anotações de cada tipo por passo: as notas viram um resumo único no fim.
+function Note([string] $title, [string] $msg) { Write-Output "[$title] $msg"; $script:summary.Add("[$title] $msg") }
 function Fail([string] $title, [string] $msg) {
     Write-Output "::error title=$title::$(Esc $msg)"
     $script:failures += $title
@@ -131,7 +133,7 @@ $code = Run-Wait "$env:WINDIR\SysWOW64\regsvr32.exe" @('/s', "`"$Dll86`"")
 $inproc86 = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID\$Clsid\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
 if ($code -ne 0 -or -not $inproc86) { Fail 'Registro x86' "regsvr32 32 bits: código $code" }
 else { Note 'Registro x86' "WOW6432Node InprocServer32 = $inproc86" }
-$friendly = (Get-ItemProperty "HKLM:\SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\$Clsid" -ErrorAction SilentlyContinue).FriendlyName
+$friendly = (Get-ItemProperty "HKLM:\SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\Bezra Cam" -ErrorAction SilentlyContinue).FriendlyName
 Note 'Categoria' "VideoInputDeviceCategory FriendlyName = '$friendly'"
 
 # --- 2-4. teste com registro do computador ---------------------------------------------------
@@ -144,17 +146,38 @@ if (Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$Clsid") { Fail 'Remoção' 'CLSID c
 $p = Start-Process -FilePath $Demo -ArgumentList @('--dll', "`"$Dll64`"", '--seconds', '0', '--register-user') `
     -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$Work\regu.out" -RedirectStandardError "$Work\regu.err"
 $userInproc = (Get-ItemProperty "HKCU:\Software\Classes\CLSID\$Clsid\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
-$userInst = Test-Path "HKCU:\Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\$Clsid"
+$userInst = Test-Path "HKCU:\Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\Bezra Cam"
 if ($p.ExitCode -ne 0 -or -not $userInproc) {
     Fail 'Registro usuário' "register_user falhou ($($p.ExitCode)): $((Get-Content "$Work\regu.out" -Raw) + (Get-Content "$Work\regu.err" -Raw))"
 } else {
     Note 'Registro usuário' "HKCU InprocServer32 = $userInproc; instância na categoria: $userInst"
     $whoami = (whoami /groups | Select-String 'Mandatory Label') -join ' '
     Note 'Integridade' $whoami
-    [void](Test-Camera 'usuario' $false)
+    if (-not (Test-Camera 'usuario' $false)) {
+        # Processos elevados (o runner roda como administrador) ignoram registros COM por usuário.
+        # Repete a lista num processo de usuário comum (integridade média), como o Discord/Chrome.
+        $bat = Join-Path $Work 'list-basic.cmd'
+        $outf = Join-Path $Work 'list-basic.txt'
+        $ff = (Get-Command ffmpeg).Source
+        Set-Content -Path $bat -Encoding ascii -Value @(
+            '@echo off',
+            "whoami /groups | findstr /c:`"Mandatory Label`" > `"$outf`"",
+            "`"$ff`" -hide_banner -list_devices true -f dshow -i dummy >> `"$outf`" 2>&1",
+            "echo FIM >> `"$outf`""
+        )
+        Remove-Item $outf -ErrorAction SilentlyContinue
+        & runas.exe /trustlevel:0x20000 "`"$bat`"" | Out-Null
+        $deadline = (Get-Date).AddSeconds(60)
+        while ((Get-Date) -lt $deadline -and -not ((Test-Path $outf) -and ((Get-Content $outf -Raw) -match 'FIM'))) { Start-Sleep 1 }
+        $basic = Get-Content $outf -Raw -ErrorAction SilentlyContinue
+        $label = ($basic -split "`n" | Select-String 'Mandatory Label' | Select-Object -First 1) -replace '\s+', ' '
+        if ($basic -match 'Bezra Cam') { Note 'Lista (usuario, comum)' "Bezra Cam aparece para processo comum com registro só do usuário. $label" }
+        else { Note 'Lista (usuario, comum)' "Bezra Cam NÃO aparece nem para processo comum. $label`n$basic" }
+    }
 }
 [void](Run-Wait "$env:WINDIR\System32\regsvr32.exe" @('/s', '/u', '/n', '/i:user', "`"$Dll64`""))
 
+Write-Output "::notice title=Resumo Bezra Cam::$(Esc ($script:summary -join "`n"))"
 if ($script:failures.Count -gt 0) {
     Write-Output "Falhas: $($script:failures -join ', ')"
     exit 1
