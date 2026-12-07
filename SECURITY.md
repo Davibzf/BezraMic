@@ -7,8 +7,8 @@ Só a versão mais recente recebe correções. Os apps do PC e do Android se atu
 
 | Versão | Suporte |
 |---|---|
-| 1.1.x | sim |
-| < 1.1 | não (atualize) |
+| 1.3.x | sim |
+| < 1.3 | não (atualize) |
 
 ## Como relatar uma falha
 
@@ -34,7 +34,12 @@ O Bezra Mic foi feito para uso em **redes de confiança** (casa, escritório) ou
   um "celular" que não comprove o PIN, e o celular recusa um PC que não o comprove.
 * **Força bruta online:** após 5 PINs errados em 60 s, o celular bloqueia novas tentativas por pelo menos 30 s,
   valendo para todas as conexões ao mesmo tempo.
-* **Microfone:** o app do Android só abre o microfone enquanto está transmitindo, com notificação visível.
+* **Canal de vídeo (desde 1.3.0):** a conexão de vídeo (TCP 48652) só é aceita com um HMAC-SHA256 do mesmo PIN,
+  ligado à sessão já autenticada; sem ele o celular fecha a conexão sem enviar nada. Tentativas erradas contam
+  para o mesmo bloqueio contra força bruta do canal de controle.
+* **Microfone e câmera:** o app do Android só abre o microfone e a câmera enquanto está transmitindo (a câmera só
+  no modo escolhido no PC), com notificação visível. A permissão da câmera é opcional. O PIN e o IP não aparecem
+  com a tela bloqueada.
 * **Atualizações:** só são baixadas por HTTPS do GitHub. O PC confere tamanho e SHA-256 do instalador; o Android
   confere SHA-256 e se o APK novo tem a mesma assinatura do app instalado. Cada Release traz também um
   `SHA256SUMS.txt` para conferir os downloads à mão (`sha256sum -c SHA256SUMS.txt`).
@@ -45,8 +50,8 @@ O Bezra Mic foi feito para uso em **redes de confiança** (casa, escritório) ou
 
 ### Limites conhecidos (não são falhas)
 
-* **O áudio não é cifrado.** Na rede Wi-Fi, quem estiver na mesma rede pode capturar os pacotes e ouvir a
-  transmissão. Use redes de confiança ou o cabo USB; evite Wi-Fi público.
+* **O áudio e o vídeo não são cifrados.** Na rede Wi-Fi, quem estiver na mesma rede pode capturar os pacotes e
+  ouvir ou ver a transmissão. Use redes de confiança ou o cabo USB; evite Wi-Fi público.
 * **PIN contra ataque offline:** quem gravar o handshake na mesma rede pode testar os 10⁶ PINs possíveis offline.
   O PIN impede conexões não autorizadas, mas não substitui uma rede segura.
 * **Descoberta na rede:** o celular responde ao broadcast de descoberta com o nome do aparelho, visível para a rede local.
@@ -58,5 +63,5 @@ O Bezra Mic foi feito para uso em **redes de confiança** (casa, escritório) ou
 ### Fora do escopo
 
 * Ataques que exigem acesso físico ou de administrador ao PC ou ao celular desbloqueado.
-* Falhas no VB-CABLE, BlackHole, ADB ou no sistema operacional (relate ao fabricante).
-* Ataques de negação de serviço na rede local (ex.: inundar as portas UDP/TCP 48650–48651).
+* Falhas no VB-CABLE, BlackHole, v4l2loopback, ADB ou no sistema operacional (relate ao fabricante).
+* Ataques de negação de serviço na rede local (ex.: inundar as portas UDP/TCP 48650–48652).

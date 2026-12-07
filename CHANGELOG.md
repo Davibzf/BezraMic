@@ -10,6 +10,32 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+## [1.3.0] - 2026-12-07
+
+O celular agora também é a webcam do PC.
+
+### Adicionado
+- **Webcam:** use qualquer câmera do celular como câmera do PC — frontal, traseira, grande-angular, teleobjetiva ou externa. O celular lista as câmeras com nomes fáceis.
+- Três modos escolhidos no PC: **Áudio**, **Câmera** ou **Áudio + Câmera**. A troca é ao vivo, sem reconectar.
+- Funciona pelo Wi-Fi (mesma rede) e pelo cabo USB, igual ao microfone.
+- **Câmera virtual Bezra Cam** para Zoom, Discord, OBS, Teams, Google Meet (Chrome/Edge) e outros apps. No Windows já vem no instalador, sem download extra (aparece nos apps que usam câmeras DirectShow, mas não no app Câmera do Windows).
+- Linux: a Bezra Cam funciona com o v4l2loopback. macOS: ainda não disponível; use a prévia do app e a captura de janela do OBS.
+- A Bezra Cam liga sozinha na primeira vez que você escolhe um modo com câmera.
+- PC: cartão **Câmera** com prévia ao vivo (decodificação por hardware via WebCodecs), fps, latência e resolução na tela, escolha de câmera, resolução (480p / 720p / 1080p), fps (30 ou 60, quando a câmera suporta), qualidade, espelhamento (automático / sim / não), lanterna (quando o celular tem flash) e **Sincronizar vídeo com áudio**.
+- Android: pedido de permissão da câmera (opcional; sem ela o áudio continua funcionando), indicação do que está sendo transmitido, prévia pequena ao vivo e o atalho **Trocar câmera**. A transmissão continua com a tela apagada.
+
+### Melhorado
+- Vídeo H.264 pelo codificador de hardware do celular, em modo de baixa latência (Constrained Baseline, sem quadros B).
+- Qualidade automática com controle de congestionamento: se a rede aperta, o celular descarta quadros velhos e baixa o bitrate em vez de acumular atraso.
+- Latência medida da captura ao quadro decodificado no PC: cerca de 17 ms (mediana) em 720p30, num teste em rede local com celular simulado. A latência real depende do celular e do Wi-Fi.
+- A saída da Bezra Cam tem tamanho fixo (1280×720 ou 1080p, com tarjas pretas): trocar a câmera, a resolução ou girar o celular não quebra o app que está assistindo.
+- Compatível com versões anteriores: PC ou celular antigos continuam funcionando só com áudio. Quem já tem o app recebe a 1.3.0 pela atualização automática (PC e Android).
+
+### Segurança
+- O canal de vídeo (TCP 48652) é autenticado com o mesmo PIN (HMAC), e tentativas erradas contam para o mesmo bloqueio contra força bruta.
+- Android: o PIN e o IP continuam escondidos na tela bloqueada.
+- Como o áudio, o vídeo não é cifrado na rede local: use redes de confiança ou o cabo USB.
+
 ## [1.2.0] - 2026-12-07
 
 Versão de auditoria completa de segurança e qualidade.
@@ -76,7 +102,8 @@ Versão de auditoria completa de segurança e qualidade.
 - Áudio PCM de 16 bits a 48 kHz sem compressão, jitter buffer adaptativo e anti-perda por redundância.
 - Pareamento por PIN de 6 dígitos com desafio-resposta HMAC-SHA256.
 
-[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.2.0...HEAD
+[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/Davibzf/BezraMic/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Davibzf/BezraMic/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Davibzf/BezraMic/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/Davibzf/BezraMic/compare/v1.0.2...v1.0.3
