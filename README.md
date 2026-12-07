@@ -126,7 +126,7 @@ para `releases/latest/download/<arquivo>`, então cada nova versão já aparece 
 
 O site de apresentação e download fica no repositório próprio
 [**Davibzf/Bezramicsite**](https://github.com/Davibzf/Bezramicsite), publicado em
-**https://davibzf.github.io/Bezramicsite/**. Os botões de download apontam para
+**https://bezramic.vercel.app**. Os botões de download apontam para
 `releases/latest/download/<arquivo>` deste repositório, então cada versão nova aparece lá sozinha.
 
 ## Desenvolvimento
