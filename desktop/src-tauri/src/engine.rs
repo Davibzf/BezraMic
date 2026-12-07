@@ -11,20 +11,26 @@ use std::time::{Duration, Instant};
 
 use bezra_mic_core::adb::{Adb, AdbDevice};
 use bezra_mic_core::auth::normalize_pin;
+use bezra_mic_core::avsync;
 use bezra_mic_core::discovery::Discovery;
 use bezra_mic_core::dsp::NoiseMode;
 use bezra_mic_core::output::{self, AudioEngine, OutputInfo};
 use bezra_mic_core::playout::{LatencyProfile, Playout, StreamFormat};
-use bezra_mic_core::protocol::{FailReason, PhoneState, Transport, TCP_PORT};
-use bezra_mic_core::session::{ConnectParams, Session, SessionEvent, SessionInfo};
+use bezra_mic_core::protocol::{CameraFacing, FailReason, MediaCaps, PhoneState, Transport, VideoState, VideoStatus, TCP_PORT};
+use bezra_mic_core::session::{ConnectParams, MediaError, MediaEvent, MediaOptions, MediaSelection, Session, SessionEvent, SessionInfo};
+use bezra_mic_core::video::{MirrorMode, VideoHub, VideoOptions, VideoStreamInfo};
 use parking_lot::Mutex;
 use serde::Serialize;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::preview::{Codec, Preview};
 use crate::settings::{SavedDevice, Settings};
+use crate::vcam::{self, Feeder, FeederCtl, FeederState, VcamProbe};
 
 pub const EV_STATE: &str = "bzmic://state";
 pub const EV_METER: &str = "bzmic://meter";
+pub const EV_VIDEO: &str = "bzmic://video";
 
 #[derive(Debug, Clone, PartialEq)]
 enum TargetKind {
@@ -37,6 +43,8 @@ struct Target {
     kind: TargetKind,
     pin: String,
     device_id: Option<String>,
+    /// USB: o túnel do vídeo (48652) foi criado.
+    video_tunnel: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
@@ -162,6 +170,96 @@ pub struct Snapshot {
     /// Windows: instalação do microfone virtual em andamento.
     pub vmic_installing: bool,
     pub update: Option<UpdateView>,
+    pub video: VideoView,
+}
+
+/// Uma câmera do celular, como a interface mostra.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraView {
+    pub id: String,
+    pub label: String,
+    /// front | back | external | other
+    pub facing: String,
+    pub torch: bool,
+    /// Resoluções (480p/720p/1080p) que esta câmera entrega.
+    pub resolutions: Vec<String>,
+    pub fps60: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamView {
+    pub width: u16,
+    pub height: u16,
+    pub coded_width: u16,
+    pub coded_height: u16,
+    pub rotation: u16,
+    pub mirror: bool,
+    pub fps: u8,
+}
+
+impl From<VideoStreamInfo> for StreamView {
+    fn from(i: VideoStreamInfo) -> Self {
+        Self { width: i.width, height: i.height, coded_width: i.coded_width, coded_height: i.coded_height, rotation: i.rotation, mirror: i.mirror, fps: i.fps }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VcamView {
+    pub enabled: bool,
+    /// 720 | 1080
+    pub height: u16,
+    pub probe: VcamProbe,
+    pub state: FeederState,
+}
+
+/// Câmera do celular: escolhas do usuário, o que o celular oferece e o estado agora.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoView {
+    /// audio | camera | both
+    pub mode: String,
+    /// off | waiting | starting | streaming | reconnecting | unsupported | permission |
+    /// unavailable | usb_tunnel | error
+    pub state: String,
+    pub message: Option<String>,
+    /// `None` antes de conectar; `false` = app do celular antigo.
+    pub cap_video: Option<bool>,
+    pub cameras: Vec<CameraView>,
+    pub camera_id: Option<String>,
+    pub resolution: String,
+    pub fps: u8,
+    pub kbps: u16,
+    /// auto | on | off
+    pub mirror: String,
+    pub torch: bool,
+    pub torch_available: bool,
+    pub av_sync: bool,
+    pub stream: Option<StreamView>,
+    pub preview_overlay: bool,
+    pub preview_visible: bool,
+    pub vcam: VcamView,
+}
+
+/// Números do vídeo para a sobreposição da prévia (`bzmic://video`, ~4 Hz).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoMeter {
+    pub active: bool,
+    pub fps: f32,
+    pub fps_in: f32,
+    pub kbps: f32,
+    pub latency_ms: Option<f32>,
+    pub latency_p95_ms: Option<f32>,
+    pub decode_ms: f32,
+    pub width: u32,
+    pub height: u32,
+    pub dropped: u64,
+    pub gaps: u64,
+    pub reconnects: u64,
+    pub av_delay_ms: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -184,9 +282,25 @@ pub struct Meter {
     pub drift_ppm: i32,
 }
 
+/// O que se sabe da câmera do celular na sessão atual.
+#[derive(Debug, Clone, Default)]
+struct MediaInfo {
+    cap_video: Option<bool>,
+    caps: Option<MediaCaps>,
+    status: Option<VideoStatus>,
+    stream: Option<VideoStreamInfo>,
+    channel_connected: bool,
+    channel_message: Option<String>,
+    error: Option<String>,
+}
+
 struct Inner {
     settings: Settings,
     session: Option<(Session, Receiver<SessionEvent>)>,
+    media_rx: Option<Receiver<MediaEvent>>,
+    media: MediaInfo,
+    /// Última seleção entregue à sessão (evita reenviar a mesma).
+    applied: Option<MediaSelection>,
     target: Option<Target>,
     conn: ConnView,
     connected_info: Option<SessionInfo>,
@@ -215,7 +329,8 @@ struct Inner {
 }
 
 pub struct Engine {
-    app: AppHandle,
+    /// `None` no motor sem janela dos testes.
+    app: Option<AppHandle>,
     settings_path: PathBuf,
     inner: Mutex<Inner>,
     playout: Arc<Playout>,
@@ -226,6 +341,16 @@ pub struct Engine {
     pc_name: String,
     started: Instant,
     pub tray_mute_item: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
+    /// Destino dos quadros da câmera, o mesmo para todas as sessões (a prévia e a câmera
+    /// virtual não precisam assinar de novo a cada reconexão).
+    hub: Arc<VideoHub>,
+    preview: Mutex<Option<Preview>>,
+    vcam: Mutex<Option<Feeder>>,
+    vcam_ctl: Arc<FeederCtl>,
+    vcam_probe: Mutex<(Option<Instant>, VcamProbe)>,
+    /// Porta do canal de vídeo (testes: o celular simulado em outra porta). `None` = 48652.
+    #[cfg(test)]
+    pub video_port: Mutex<Option<u16>>,
 }
 
 fn pc_name() -> String {
@@ -329,12 +454,114 @@ pub fn parse_address(s: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("Endereço inválido: \"{s}\""))
 }
 
+// ------------------------------------------------------------ câmera: escolhas
+
+pub const MEDIA_MODES: [&str; 3] = ["audio", "camera", "both"];
+pub const RESOLUTIONS: [(&str, u16); 3] = [("480p", 480), ("720p", 720), ("1080p", 1080)];
+const MAX_KBPS: u16 = 20_000;
+const CAMERA_ID_MAX: usize = 64;
+
+fn res_height(name: &str) -> u16 {
+    RESOLUTIONS.iter().find(|(n, _)| *n == name).map(|(_, h)| *h).unwrap_or(720)
+}
+
+fn mirror_code(m: &str) -> u8 {
+    match m {
+        "on" => 1,
+        "off" => 2,
+        _ => 0,
+    }
+}
+
+fn facing_name(f: CameraFacing) -> &'static str {
+    match f {
+        CameraFacing::Front => "front",
+        CameraFacing::Back => "back",
+        CameraFacing::External => "external",
+        CameraFacing::Unknown(_) => "other",
+    }
+}
+
+/// A câmera que vale para este celular: a preferida (se ainda existir), senão a traseira.
+fn chosen_camera<'a>(s: &Settings, device_id: Option<&str>, caps: Option<&'a MediaCaps>) -> (String, Option<&'a bezra_mic_core::protocol::CameraInfo>) {
+    let pref = device_id.and_then(|d| s.camera_by_device.get(d)).cloned();
+    let Some(caps) = caps.filter(|c| !c.cameras.is_empty()) else { return (pref.unwrap_or_default(), None) };
+    let cam = pref
+        .as_deref()
+        .and_then(|p| caps.cameras.iter().find(|c| c.id == p))
+        .or_else(|| caps.cameras.iter().find(|c| c.facing == CameraFacing::Back))
+        .unwrap_or(&caps.cameras[0]);
+    (cam.id.clone(), Some(cam))
+}
+
+/// Tamanho pedido ao celular: o da câmera mais perto da resolução escolhida (lado menor),
+/// preferindo 16:9; sem a lista do celular, o tamanho nominal.
+fn pick_size(cam: Option<&bezra_mic_core::protocol::CameraInfo>, target: u16, fps: u8) -> (u16, u16, u8) {
+    let nominal = (((target as u32 * 16 / 9 + 1) & !1) as u16, target, fps);
+    let Some(cam) = cam.filter(|c| !c.sizes.is_empty()) else { return nominal };
+    let score = |z: &bezra_mic_core::protocol::CameraSize| {
+        let short = z.width.min(z.height) as i32;
+        let long = z.width.max(z.height) as i32;
+        let aspect = (long * 9 - short * 16).abs() * 100 / (short * 16).max(1);
+        ((short - target as i32).abs(), aspect, -(long))
+    };
+    let best = cam.sizes.iter().filter(|z| z.width > 0 && z.height > 0).min_by_key(|z| score(z));
+    match best {
+        Some(z) => (z.width, z.height, if z.max_fps > 0 { fps.min(z.max_fps) } else { fps }),
+        None => nominal,
+    }
+}
+
+/// Resoluções que a câmera entrega (pelo lado menor do maior tamanho).
+fn camera_resolutions(cam: &bezra_mic_core::protocol::CameraInfo) -> Vec<String> {
+    let best = cam.sizes.iter().map(|z| z.width.min(z.height)).max().unwrap_or(0);
+    if cam.sizes.is_empty() {
+        return RESOLUTIONS.iter().map(|(n, _)| n.to_string()).collect();
+    }
+    RESOLUTIONS.iter().filter(|(_, h)| best + 8 >= *h).map(|(n, _)| n.to_string()).collect()
+}
+
+/// A seleção de mídia a partir das preferências (e da lista de câmeras, quando já chegou).
+pub fn build_selection(s: &Settings, device_id: Option<&str>, caps: Option<&MediaCaps>) -> MediaSelection {
+    let mode = s.media_mode.as_str();
+    let (camera_id, cam) = chosen_camera(s, device_id, caps);
+    let (width, height, fps) = pick_size(cam, res_height(&s.video_resolution), if s.video_fps == 60 { 60 } else { 30 });
+    MediaSelection {
+        audio: mode != "camera",
+        video: mode == "camera" || mode == "both",
+        camera_id,
+        width,
+        height,
+        fps,
+        kbps: s.video_kbps.min(MAX_KBPS),
+        torch: s.torch && cam.is_none_or(|c| c.torch),
+    }
+}
+
+fn media_error(e: MediaError) -> String {
+    match e {
+        MediaError::Unsupported => "Atualize o app do celular para usar a câmera.".into(),
+        MediaError::SendFailed => "Não consegui falar com o celular. Ele vai reconectar sozinho.".into(),
+        MediaError::Start(m) => format!("Não consegui abrir o vídeo: {m}"),
+    }
+}
+
 impl Engine {
     pub fn new(app: AppHandle) -> Arc<Engine> {
         let config_dir = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let resource_dir = app.path().resource_dir().ok();
+        Self::build(Some(app), config_dir, resource_dir)
+    }
+
+    /// Motor sem janela (testes ponta a ponta): nada é emitido.
+    #[cfg(test)]
+    pub fn new_headless(config_dir: PathBuf) -> Arc<Engine> {
+        Self::build(None, config_dir, None)
+    }
+
+    fn build(app: Option<AppHandle>, config_dir: PathBuf, resource_dir: Option<PathBuf>) -> Arc<Engine> {
         let settings_path = config_dir.join("settings.json");
         let settings = Settings::load(&settings_path);
-        let resource_dir = app.path().resource_dir().ok();
 
         #[cfg(target_os = "linux")]
         if settings.output_device.as_deref() == Some(LINUX_VIRTUAL_OUTPUT) {
@@ -356,12 +583,19 @@ impl Engine {
 
         let outputs = output::output_device_names();
         let auto_mode = settings.connect_on_start;
+        let vcam_ctl = Arc::new(FeederCtl::default());
+        vcam_ctl.mirror.store(mirror_code(&settings.video_mirror), Relaxed);
+        let vcam_on = settings.vcam_enabled;
+        vcam::set_resource_dir(resource_dir.clone());
         let engine = Arc::new(Engine {
             app,
             settings_path,
             inner: Mutex::new(Inner {
                 settings,
                 session: None,
+                media_rx: None,
+                media: MediaInfo::default(),
+                applied: None,
                 target: None,
                 conn: ConnView { status: "idle".into(), ..Default::default() },
                 connected_info: None,
@@ -391,12 +625,24 @@ impl Engine {
             pc_name: pc_name(),
             started: Instant::now(),
             tray_mute_item: Mutex::new(None),
+            hub: VideoHub::new(),
+            preview: Mutex::new(None),
+            vcam: Mutex::new(None),
+            vcam_ctl,
+            vcam_probe: Mutex::new((None, VcamProbe::default())),
+            #[cfg(test)]
+            video_port: Mutex::new(None),
         });
         engine.apply_outputs();
+        if vcam_on {
+            engine.start_vcam();
+        }
         let e2 = engine.clone();
         thread::Builder::new().name("bzmic-supervisor".into()).spawn(move || e2.supervise()).expect("supervisor");
-        let e3 = engine.clone();
-        thread::Builder::new().name("bzmic-update".into()).spawn(move || e3.update_loop()).expect("update");
+        if engine.app.is_some() {
+            let e3 = engine.clone();
+            thread::Builder::new().name("bzmic-update".into()).spawn(move || e3.update_loop()).expect("update");
+        }
         engine
     }
 
@@ -458,9 +704,9 @@ impl Engine {
         // pasta do próprio app (por usuário), não a pasta temporária compartilhada
         let dir = self
             .app
-            .path()
-            .app_local_data_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("br.com.bezratech.mic"))
+            .as_ref()
+            .and_then(|a| a.path().app_local_data_dir().ok())
+            .unwrap_or_else(|| std::env::temp_dir().join("br.com.bezratech.mic"))
             .join("updates");
         match crate::updater::download(&asset, &dir, |p| self.set_update(|u| u.progress = p)) {
             Ok(file) => {
@@ -501,25 +747,28 @@ impl Engine {
                     return Err(e);
                 }
                 // o instalador precisa do app fechado; ele reabre o Bezra Mic ao terminar
-                let app = self.app.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(400));
-                    crate::quit(&app);
-                });
+                if let Some(app) = self.app.clone() {
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(400));
+                        crate::quit(&app);
+                    });
+                }
                 Ok(())
             }
             (Some("error"), _) => {
                 // tenta de novo
                 self.inner.lock().update = None;
-                let me = self.app.state::<Arc<Engine>>().inner().clone();
-                thread::spawn(move || me.check_update_once());
+                if let Some(me) = self.app.as_ref().map(|a| a.state::<Arc<Engine>>().inner().clone()) {
+                    thread::spawn(move || me.check_update_once());
+                }
                 Ok(())
             }
             (Some("downloading"), _) => Err("A atualização ainda está sendo baixada.".into()),
             (Some("installing"), _) => Ok(()), // clique repetido: o instalador já foi aberto
             _ => {
                 use tauri_plugin_opener::OpenerExt;
-                self.app.opener().open_url(crate::updater::RELEASES_PAGE, None::<&str>).map_err(|e| e.to_string())
+                let app = self.app.as_ref().ok_or("sem janela")?;
+                app.opener().open_url(crate::updater::RELEASES_PAGE, None::<&str>).map_err(|e| e.to_string())
             }
         }
     }
@@ -610,6 +859,8 @@ impl Engine {
             "startMinimized" => s.start_minimized = value.as_bool().unwrap_or(false),
             "closeToTray" => s.close_to_tray = value.as_bool().unwrap_or(true),
             "theme" => s.theme = if value.as_str() == Some("light") { "light" } else { "dark" }.into(),
+            "previewOverlay" => s.preview_overlay = value.as_bool().unwrap_or(true),
+            "previewVisible" => s.preview_visible = value.as_bool().unwrap_or(true),
             _ => return Err(format!("preferência desconhecida: {key}")),
         }
         g.settings.save(&self.settings_path);
@@ -658,7 +909,7 @@ impl Engine {
                 saved.map(|d| d.pin.clone()).filter(|p| valid_pin(p)).ok_or("PIN_REQUIRED")?
             }
         };
-        self.start(Target { kind: TargetKind::Wifi(addr), pin, device_id }, true);
+        self.start(Target { kind: TargetKind::Wifi(addr), pin, device_id, video_tunnel: true }, true);
         Ok(())
     }
 
@@ -671,8 +922,9 @@ impl Engine {
             Some(p) => p,
             None => self.inner.lock().settings.device_by_serial(serial).map(|d| d.pin.clone()).filter(|p| valid_pin(p)).ok_or("PIN_REQUIRED")?,
         };
-        self.prepare_usb(serial)?;
-        self.start(Target { kind: TargetKind::Usb(serial.to_string()), pin, device_id: None }, true);
+        let video_tunnel = self.prepare_usb(serial)?;
+        let device_id = self.inner.lock().settings.device_by_serial(serial).map(|d| d.id.clone());
+        self.start(Target { kind: TargetKind::Usb(serial.to_string()), pin, device_id, video_tunnel }, true);
         Ok(())
     }
 
@@ -684,7 +936,8 @@ impl Engine {
         g.clone()
     }
 
-    fn prepare_usb(&self, serial: &str) -> Result<(), String> {
+    /// Prepara os túneis do cabo. `Ok(false)`: o áudio funciona, mas o túnel do vídeo falhou.
+    fn prepare_usb(&self, serial: &str) -> Result<bool, String> {
         let adb = self.adb().ok_or("ADB não encontrado. Reinstale o Bezra Mic ou instale o Android Platform-Tools.")?;
         let devs = adb.devices()?;
         let d = devs.iter().find(|d| d.serial == serial).ok_or("Celular não encontrado no cabo. Reconecte o USB.")?;
@@ -693,7 +946,7 @@ impl Engine {
             "unauthorized" => return Err("Toque em \"Permitir\" na janela de depuração USB que apareceu no celular.".into()),
             other => return Err(format!("Celular em estado \"{other}\". Reconecte o cabo.")),
         }
-        adb.forward(serial, TCP_PORT, TCP_PORT).map_err(|e| format!("Falha ao preparar o túnel USB: {e}"))
+        adb.forward_media(serial).map_err(|e| format!("Falha ao preparar o túnel USB: {e}"))
     }
 
     fn start(&self, target: Target, user: bool) {
@@ -716,12 +969,30 @@ impl Engine {
             TargetKind::Usb(_) => (SocketAddr::from(([127, 0, 0, 1], TCP_PORT)), Transport::Tcp),
         };
         let (tx, rx) = mpsc::channel();
-        let session = Session::start(
+        let (mtx, mrx) = mpsc::channel();
+        // a escolha do usuário (áudio/câmera, câmera preferida deste celular, tamanho) vai junto
+        // e é aplicada assim que a sessão autentica — vale para conexão nova e reconexão
+        let selection = {
+            let g = self.inner.lock();
+            build_selection(&g.settings, target.device_id.as_deref(), None)
+        };
+        let session = Session::start_with_media(
             ConnectParams { addr, pin: target.pin.clone(), transport, client_name: self.pc_name.clone() },
             self.playout.clone(),
             tx,
+            MediaOptions {
+                events: Some(mtx),
+                video_addr: self.video_addr_override(addr),
+                selection: Some(selection.clone()),
+                // o espelho é aplicado na prévia e na câmera virtual (dá para mudar sem reconectar)
+                video: VideoOptions { decode: true, mirror: MirrorMode::Never, apply_rotation: true },
+                hub: Some(self.hub.clone()),
+            },
         );
         let mut g = self.inner.lock();
+        g.media_rx = Some(mrx);
+        g.media = MediaInfo::default();
+        g.applied = Some(selection);
         let attempt = g.attempts;
         g.conn = ConnView {
             status: if attempt > 0 { "reconnecting" } else { "connecting" }.into(),
@@ -749,6 +1020,9 @@ impl Engine {
             g.target = None;
             g.connected_info = None;
             g.phone = None;
+            g.media = MediaInfo::default();
+            g.media_rx = None;
+            g.applied = None;
             g.conn = ConnView { status: "idle".into(), ..Default::default() };
             g.session.take()
         };
@@ -835,18 +1109,397 @@ impl Engine {
 
     pub fn set_window_visible(&self, v: bool) {
         self.inner.lock().window_visible = v;
+        if !v {
+            // janela na bandeja: ninguém vê a prévia (a interface liga de novo ao voltar)
+            self.stop_preview();
+        }
     }
 
     pub fn shutdown(&self) {
+        self.stop_preview();
+        if let Some(f) = self.vcam.lock().take() {
+            f.stop();
+        }
         let old = self.inner.lock().session.take();
         if let Some((s, _)) = old {
             s.stop();
         }
         if let Some(adb) = self.adb.lock().as_ref() {
             if let Some(TargetKind::Usb(serial)) = self.inner.lock().target.as_ref().map(|t| t.kind.clone()) {
-                adb.remove_forward(&serial, TCP_PORT);
+                adb.remove_media_forwards(&serial);
             }
         }
+    }
+
+    // ------------------------------------------------------------ câmera
+
+    #[cfg(test)]
+    fn video_addr_override(&self, control: SocketAddr) -> Option<SocketAddr> {
+        self.video_port.lock().map(|p| SocketAddr::new(control.ip(), p))
+    }
+
+    #[cfg(not(test))]
+    fn video_addr_override(&self, _control: SocketAddr) -> Option<SocketAddr> {
+        None // IP do controle : 48652 (USB: 127.0.0.1, pelo túnel do adb)
+    }
+
+    fn emit<S: Serialize + Clone>(&self, ev: &str, payload: S) {
+        if let Some(app) = &self.app {
+            let _ = app.emit(ev, payload);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn hub(&self) -> Arc<VideoHub> {
+        self.hub.clone()
+    }
+
+    /// Recalcula a seleção e entrega à sessão, se mudou. Sem sessão, fica para a próxima conexão.
+    fn apply_media(&self) -> Result<(), String> {
+        let mut g = self.inner.lock();
+        let device = g.conn.device_id.clone().or_else(|| g.target.as_ref().and_then(|t| t.device_id.clone()));
+        let sel = build_selection(&g.settings, device.as_deref(), g.media.caps.as_ref());
+        if g.applied.as_ref() == Some(&sel) {
+            return Ok(());
+        }
+        let Some((session, _)) = &g.session else { return Ok(()) };
+        let res = session.set_media(sel.clone());
+        g.applied = Some(sel.clone());
+        if sel.video {
+            g.media.error = None;
+        }
+        drop(g);
+        self.schedule_emit();
+        res.map_err(media_error)
+    }
+
+    fn save_and_apply(&self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        {
+            let mut g = self.inner.lock();
+            f(&mut g.settings);
+            g.settings.save(&self.settings_path);
+        }
+        let r = self.apply_media();
+        self.schedule_emit();
+        r
+    }
+
+    /// audio | camera | both
+    pub fn set_media_mode(&self, mode: &str) -> Result<(), String> {
+        if !MEDIA_MODES.contains(&mode) {
+            return Err("Modo inválido.".into());
+        }
+        let r = self.save_and_apply(|s| s.media_mode = mode.into());
+        if mode == "audio" {
+            self.stop_preview();
+        } else {
+            // primeira vez usando a câmera: a Bezra Cam já liga, para aparecer nos outros apps
+            let first = {
+                let g = self.inner.lock();
+                !g.settings.vcam_touched && !g.settings.vcam_enabled && vcam::probe().supported
+            };
+            if first {
+                let _ = self.set_vcam(true, None);
+            }
+        }
+        r
+    }
+
+    /// Câmera do celular conectado (lembrada para este celular).
+    pub fn set_camera(&self, id: &str) -> Result<(), String> {
+        let device = {
+            let g = self.inner.lock();
+            if id.is_empty() || id.len() > CAMERA_ID_MAX || id.chars().any(char::is_control) {
+                return Err("Câmera inválida.".into());
+            }
+            let known = g.media.caps.as_ref().is_some_and(|c| c.cameras.iter().any(|c| c.id == id));
+            if !known {
+                return Err("Essa câmera não está mais disponível no celular.".into());
+            }
+            g.conn.device_id.clone().ok_or("Conecte o celular primeiro.")?
+        };
+        self.save_and_apply(|s| {
+            s.camera_by_device.insert(device, id.to_string());
+        })
+    }
+
+    pub fn set_video_format(&self, resolution: &str, fps: u8, kbps: u16) -> Result<(), String> {
+        if !RESOLUTIONS.iter().any(|(n, _)| *n == resolution) {
+            return Err("Resolução inválida.".into());
+        }
+        if fps != 30 && fps != 60 {
+            return Err("Use 30 ou 60 quadros por segundo.".into());
+        }
+        if kbps > MAX_KBPS {
+            return Err("Qualidade inválida.".into());
+        }
+        self.save_and_apply(|s| {
+            s.video_resolution = resolution.into();
+            s.video_fps = fps;
+            s.video_kbps = kbps;
+        })
+    }
+
+    pub fn set_mirror(&self, mode: &str) -> Result<(), String> {
+        if !matches!(mode, "auto" | "on" | "off") {
+            return Err("Opção de espelho inválida.".into());
+        }
+        self.vcam_ctl.mirror.store(mirror_code(mode), Relaxed);
+        self.save_and_apply(|s| s.video_mirror = mode.into())
+    }
+
+    pub fn set_torch(&self, on: bool) -> Result<(), String> {
+        self.save_and_apply(|s| s.torch = on)
+    }
+
+    pub fn set_av_sync(&self, on: bool) -> Result<(), String> {
+        if !on {
+            self.vcam_ctl.delay_ms.store(0, Relaxed);
+        }
+        self.save_and_apply(|s| s.av_sync = on)
+    }
+
+    pub fn request_keyframe(&self) -> bool {
+        self.inner.lock().session.as_ref().is_some_and(|(s, _)| s.request_keyframe())
+    }
+
+    /// Pede de novo a lista de câmeras ao celular (ex.: depois de dar a permissão lá).
+    pub fn refresh_cameras(&self) -> Result<(), String> {
+        let g = self.inner.lock();
+        let (s, _) = g.session.as_ref().ok_or("Conecte o celular primeiro.")?;
+        s.query_media().map_err(media_error)
+    }
+
+    // ------------------------------------------------------------ câmera virtual
+
+    fn start_vcam(&self) {
+        let h = self.inner.lock().settings.vcam_height;
+        let (w, h) = if h == 1080 { (1920, 1080) } else { (1280, 720) };
+        let old = self.vcam.lock().replace(Feeder::start(self.hub.clone(), self.vcam_ctl.clone(), w, h, 30, vcam::open));
+        if let Some(f) = old {
+            f.stop();
+        }
+    }
+
+    pub fn set_vcam(&self, enabled: bool, height: Option<u16>) -> Result<(), String> {
+        if let Some(h) = height {
+            if h != 720 && h != 1080 {
+                return Err("Tamanho inválido.".into());
+            }
+        }
+        let restart = {
+            let mut g = self.inner.lock();
+            let changed = height.is_some_and(|h| h != g.settings.vcam_height);
+            g.settings.vcam_enabled = enabled;
+            g.settings.vcam_touched = true;
+            if let Some(h) = height {
+                g.settings.vcam_height = h;
+            }
+            g.settings.save(&self.settings_path);
+            changed
+        };
+        let running = self.vcam.lock().is_some();
+        if enabled && (!running || restart) {
+            self.start_vcam();
+        } else if !enabled {
+            let old = self.vcam.lock().take();
+            if let Some(f) = old {
+                f.stop();
+            }
+        }
+        self.vcam_probe.lock().0 = None;
+        self.schedule_emit();
+        Ok(())
+    }
+
+    /// Windows: registra a Bezra Cam (botão "Instalar/Reparar"). Nos outros sistemas, explica.
+    pub fn install_vcam(&self) -> Result<String, String> {
+        let r = vcam::install();
+        self.vcam_probe.lock().0 = None;
+        self.schedule_emit();
+        r
+    }
+
+    fn vcam_view(&self, s: &Settings) -> VcamView {
+        let probe = {
+            let mut p = self.vcam_probe.lock();
+            if p.0.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                *p = (Some(Instant::now()), vcam::probe());
+            }
+            p.1.clone()
+        };
+        VcamView { enabled: s.vcam_enabled, height: s.vcam_height, probe, state: self.vcam_ctl.state.lock().clone() }
+    }
+
+    // ------------------------------------------------------------ prévia
+
+    /// Liga a prévia: `codec` "h264" (WebCodecs na interface) ou "jpeg" (reserva).
+    pub fn start_preview(self: &Arc<Self>, channel: Channel<InvokeResponseBody>, codec: &str, max_width: u32, max_fps: u32) -> Result<(), String> {
+        let codec = Codec::parse(codec).ok_or("Formato de prévia inválido.")?;
+        let sink: crate::preview::Sink = Arc::new(move |b: Vec<u8>| channel.send(InvokeResponseBody::Raw(b)).is_ok());
+        let me = Arc::downgrade(self);
+        let keyframe: crate::preview::KeyframeFn = Arc::new(move || {
+            if let Some(e) = me.upgrade() {
+                e.request_keyframe();
+            }
+        });
+        let p = Preview::start(codec, self.hub.clone(), sink, keyframe, max_width, max_fps);
+        let old = self.preview.lock().replace(p);
+        if let Some(o) = old {
+            o.stop();
+        }
+        Ok(())
+    }
+
+    pub fn stop_preview(&self) {
+        let old = self.preview.lock().take();
+        if let Some(o) = old {
+            o.stop();
+        }
+    }
+
+    fn video_view(&self, g: &Inner) -> VideoView {
+        let s = &g.settings;
+        let m = &g.media;
+        let connected = g.conn.status == "connected";
+        let device = g.conn.device_id.as_deref();
+        let (camera_id, cam) = chosen_camera(s, device, m.caps.as_ref());
+        let cameras = m
+            .caps
+            .as_ref()
+            .map(|c| {
+                c.cameras
+                    .iter()
+                    .map(|c| CameraView {
+                        id: c.id.clone(),
+                        label: display_text(&c.label, NAME_MAX),
+                        facing: facing_name(c.facing).into(),
+                        torch: c.torch,
+                        resolutions: camera_resolutions(c),
+                        fps60: c.sizes.iter().any(|z| z.max_fps >= 60),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let usb_no_tunnel = matches!(g.target.as_ref(), Some(Target { kind: TargetKind::Usb(_), video_tunnel: false, .. }));
+        let video_on = s.media_mode != "audio";
+        let status_msg = m.status.as_ref().map(|v| display_text(&v.message, MESSAGE_MAX)).filter(|t| !t.is_empty());
+        let (state, message): (&str, Option<String>) = if !video_on {
+            ("off", None)
+        } else if !connected {
+            ("waiting", None)
+        } else if m.cap_video == Some(false) {
+            ("unsupported", Some("O app do celular é de uma versão sem câmera. Atualize o Bezra Mic no celular para usar a câmera.".into()))
+        } else if usb_no_tunnel {
+            ("usb_tunnel", Some("Não consegui abrir o túnel do vídeo pelo cabo. Reconecte o USB ou use o Wi-Fi.".into()))
+        } else if m.caps.as_ref().is_some_and(|c| !c.permission) {
+            ("permission", Some("Falta a permissão de câmera no celular. Abra o Bezra Mic no celular e toque em Permitir.".into()))
+        } else if let Some(e) = &m.error {
+            ("error", Some(e.clone()))
+        } else if m.status.as_ref().is_some_and(|v| v.state == VideoState::Error) {
+            ("error", Some(status_msg.clone().unwrap_or_else(|| "A câmera do celular não abriu. Ela pode estar em uso por outro app.".into())))
+        } else if m.caps.as_ref().is_some_and(|c| !c.available) {
+            ("unavailable", Some("A câmera do celular está ocupada (outro app usando ou celular bloqueado).".into()))
+        } else if m.status.as_ref().is_some_and(|v| v.state == VideoState::Streaming) {
+            if m.channel_connected {
+                ("streaming", None)
+            } else if m.channel_message.is_some() {
+                ("reconnecting", m.channel_message.clone())
+            } else {
+                ("starting", None)
+            }
+        } else {
+            ("starting", status_msg)
+        };
+        VideoView {
+            mode: s.media_mode.clone(),
+            state: state.into(),
+            message,
+            cap_video: if connected { m.cap_video } else { None },
+            cameras,
+            camera_id: (!camera_id.is_empty()).then_some(camera_id),
+            resolution: s.video_resolution.clone(),
+            fps: s.video_fps,
+            kbps: s.video_kbps,
+            mirror: s.video_mirror.clone(),
+            torch: s.torch,
+            torch_available: cam.is_some_and(|c| c.torch),
+            av_sync: s.av_sync,
+            stream: m.stream.map(Into::into),
+            preview_overlay: s.preview_overlay,
+            preview_visible: s.preview_visible,
+            vcam: self.vcam_view(s),
+        }
+    }
+
+    fn handle_media_event(&self, ev: MediaEvent) {
+        let mut reapply = false;
+        {
+            let mut g = self.inner.lock();
+            let m = &mut g.media;
+            match ev {
+                MediaEvent::Capabilities { cap_video } => m.cap_video = Some(cap_video),
+                MediaEvent::MediaCaps(c) => {
+                    m.caps = Some(c);
+                    reapply = true;
+                }
+                MediaEvent::VideoStatus(v) => {
+                    if v.state == VideoState::Streaming {
+                        m.error = None;
+                    }
+                    m.status = Some(v);
+                }
+                MediaEvent::VideoConfig(i) => m.stream = Some(i),
+                MediaEvent::VideoChannel { connected, message } => {
+                    m.channel_connected = connected;
+                    m.channel_message = (!connected).then(|| display_text(&message, MESSAGE_MAX)).filter(|t| !t.is_empty());
+                }
+                MediaEvent::VideoError(e) => m.error = Some(display_text(&e, MESSAGE_MAX)),
+            }
+        }
+        if reapply {
+            // a lista de câmeras chegou: câmera preferida, tamanho exato e lanterna
+            if let Err(e) = self.apply_media() {
+                log::warn!("câmera: {e}");
+            }
+        }
+    }
+
+    fn video_meter(&self) -> VideoMeter {
+        let st = self.hub.stats.snapshot();
+        let streaming = self.inner.lock().media.channel_connected;
+        VideoMeter {
+            active: streaming && st.frames_delivered > 0,
+            fps: st.fps_out,
+            fps_in: st.fps_in,
+            kbps: st.kbps,
+            latency_ms: st.latency_ms_median,
+            latency_p95_ms: st.latency_ms_p95,
+            decode_ms: st.decode_ms_avg,
+            width: st.width,
+            height: st.height,
+            dropped: st.frames_dropped,
+            gaps: st.seq_gaps,
+            reconnects: st.reconnects,
+            av_delay_ms: self.vcam_ctl.delay_ms.load(Relaxed) as f32,
+        }
+    }
+
+    /// Sincronia com o áudio: atrasa a câmera virtual pela diferença das latências.
+    fn update_av_delay(&self) {
+        let g = self.inner.lock();
+        let on = g.settings.av_sync && g.settings.media_mode == "both";
+        let delay = match (&g.session, on) {
+            (Some((s, _)), true) => {
+                let out = self.audio.status.lock().main.clone();
+                let a = avsync::audio_latency(&self.playout, &s.net, out.as_ref());
+                let v = self.hub.stats.snapshot().latency_ms_median.unwrap_or(0.0);
+                avsync::video_delay_for_sync(a.total_ms, v)
+            }
+            _ => 0.0,
+        };
+        drop(g);
+        self.vcam_ctl.delay_ms.store(delay.round() as u32, Relaxed);
     }
 
     // ------------------------------------------------------------ estado
@@ -900,6 +1553,7 @@ impl Engine {
             linux_virtual_mic: linux_vm,
             vmic_installing: g.vmic_installing,
             update: g.update.clone(),
+            video: self.video_view(&g),
         }
     }
 
@@ -910,7 +1564,7 @@ impl Engine {
         if g.last_snapshot.as_ref() != Some(&snap) {
             g.last_snapshot = Some(snap.clone());
             drop(g);
-            let _ = self.app.emit(EV_STATE, snap);
+            self.emit(EV_STATE, snap);
         }
     }
 
@@ -1002,6 +1656,9 @@ impl Engine {
                     s.set_mute(muted);
                 }
                 g.connected_info = Some(info);
+                drop(g);
+                // conexão pelo IP digitado: só agora se sabe qual celular é (câmera preferida dele)
+                let _ = self.apply_media();
             }
             SessionEvent::PhoneState(p) => g.phone = Some(p),
             SessionEvent::PhoneNotice { level, text } => {
@@ -1016,6 +1673,7 @@ impl Engine {
             SessionEvent::AuthFailed { reason, retry_after_ms } => {
                 let msg = fail_message(reason, retry_after_ms);
                 g.session = None;
+                g.media = MediaInfo::default();
                 g.reconnect_at = None;
                 // PIN recusado: não apaga o aparelho salvo, porque essa resposta chega antes de o
                 // "celular" provar que conhece o PIN (um falso na rede poderia apagar os pareamentos).
@@ -1028,6 +1686,7 @@ impl Engine {
                 let reason = display_text(&reason, MESSAGE_MAX);
                 g.session = None;
                 g.phone = None;
+                g.media = MediaInfo::default();
                 let was_connected = g.connected_info.take().is_some();
                 // conexão que cai em poucos segundos, várias vezes seguidas, não vai se resolver
                 // reconectando: para e mostra o motivo, em vez de ficar num laço infinito
@@ -1091,14 +1750,18 @@ impl Engine {
             }
             t
         };
+        let mut target = target;
         if let TargetKind::Usb(serial) = &target.kind {
-            if let Err(e) = self.prepare_usb(serial) {
-                let mut g = self.inner.lock();
-                g.attempts += 1;
-                g.reconnect_at = Some(Instant::now() + Duration::from_secs(2));
-                g.conn.message = Some(e);
-                g.conn.attempt = g.attempts;
-                return;
+            match self.prepare_usb(serial) {
+                Ok(v) => target.video_tunnel = v,
+                Err(e) => {
+                    let mut g = self.inner.lock();
+                    g.attempts += 1;
+                    g.reconnect_at = Some(Instant::now() + Duration::from_secs(2));
+                    g.conn.message = Some(e);
+                    g.conn.attempt = g.attempts;
+                    return;
+                }
             }
         }
         self.start(target, false);
@@ -1135,7 +1798,7 @@ impl Engine {
                 .max_by_key(|(f, _)| last.as_deref() == Some(&f.id));
             if let Some((f, d)) = pick {
                 log::info!("conectando automaticamente a {}", d.name);
-                self.start(Target { kind: TargetKind::Wifi(f.addr), pin: d.pin.clone(), device_id: Some(d.id.clone()) }, false);
+                self.start(Target { kind: TargetKind::Wifi(f.addr), pin: d.pin.clone(), device_id: Some(d.id.clone()), video_tunnel: true }, false);
             }
         }
     }
@@ -1154,16 +1817,32 @@ impl Engine {
                     None => Vec::new(),
                 }
             };
-            let changed = !events.is_empty();
+            let media: Vec<MediaEvent> = {
+                let g = self.inner.lock();
+                match &g.media_rx {
+                    Some(rx) => rx.try_iter().collect(),
+                    None => Vec::new(),
+                }
+            };
+            let changed = !events.is_empty() || !media.is_empty();
             for ev in events {
                 self.handle_event(ev);
+            }
+            for ev in media {
+                self.handle_media_event(ev);
             }
             self.try_reconnect();
 
             // medidores a 20 Hz (só com a janela visível)
             let visible = self.inner.lock().window_visible;
             if visible {
-                let _ = self.app.emit(EV_METER, self.meter());
+                self.emit(EV_METER, self.meter());
+                if tick.is_multiple_of(5) && self.inner.lock().settings.media_mode != "audio" {
+                    self.emit(EV_VIDEO, self.video_meter());
+                }
+            }
+            if tick.is_multiple_of(10) {
+                self.update_av_delay();
             }
 
             // listas lentas

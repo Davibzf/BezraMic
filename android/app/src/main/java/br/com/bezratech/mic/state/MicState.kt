@@ -35,6 +35,26 @@ data class NetAddress(val label: String, val address: String)
 
 enum class Phase { OFF, LISTENING, STREAMING }
 
+/** Situação da câmera (espelha o VIDEO_STATUS enviado ao PC). `state` usa Protocol.VIDEO_*. */
+data class VideoUi(
+    val state: Int = 0,
+    val cameraId: String = "",
+    val label: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Int = 0,
+    val message: String = "",
+    val sensorOrientation: Int = 90,
+    val front: Boolean = false,
+    val torch: Boolean = false,
+    /** Há outra câmera para "trocar câmera". */
+    val canSwitch: Boolean = false,
+) {
+    val on get() = state == 1 || state == 2
+    val live get() = state == 2
+    val error get() = state == 3
+}
+
 data class UiState(
     val phase: Phase = Phase.OFF,
     val pin: String = "------",
@@ -46,6 +66,11 @@ data class UiState(
     val error: String? = null,
     val lockedSeconds: Int = 0,
     val streamedSeconds: Long = 0,
+    /** Microfone ligado na sessão (o PC pode pedir só câmera). */
+    val audioOn: Boolean = true,
+    val video: VideoUi = VideoUi(),
+    val hasCamera: Boolean = false,
+    val cameraGranted: Boolean = false,
 )
 
 /** Estado do processo, compartilhado entre o serviço e a interface. */

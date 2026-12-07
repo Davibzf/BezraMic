@@ -130,6 +130,7 @@ mensagem desconhecidos (os dois lados já faziam isso), e o celular novo só fal
    `mac_v = HMAC-SHA256(PIN, "BZMC-V" ‖ nonce_cel ‖ nonce_pc ‖ u32 sessão)` (nonces do handshake).
 2. O celular confere (tempo constante) contra a sessão ativa. Se não confere, fecha sem responder.
    Um canal novo da mesma sessão substitui o anterior. Prazo de 5 s para o PC enviar esses 40 bytes.
+   Um `mac_v` errado para a sessão certa conta como PIN errado no mesmo bloqueio do canal de controle.
 3. Daí em diante só o celular escreve, com quadros `[u32 len][u8 tipo][payload]` (máx. 4 MiB):
 
 | Tipo | Nome | Payload |
@@ -139,6 +140,16 @@ mensagem desconhecidos (os dois lados já faziam isso), e o celular novo só fal
 
 * `VIDEO_CONFIG` vem antes do primeiro quadro e de novo sempre que o codificador reinicia (troca de
   câmera, resolução, rotação). Todo quadro-chave também carrega SPS/PPS na frente.
+* Exibição: aplicar primeiro a `rotação` (sentido horário) e depois o espelhamento horizontal.
+* Um `VIDEO_CONFIG` no meio da transmissão (ex.: o celular girou) significa codificador novo: o PC
+  reinicia o decodificador e espera o próximo quadro-chave.
+* O celular registra a sessão (para conferir `mac_v`) **antes** de enviar `AUTH_OK`: o PC abre o canal
+  de vídeo logo em seguida.
+* A cada canal de vídeo novo o celular reenvia o último `VIDEO_CONFIG` e emite um quadro-chave; o PC
+  também manda `KEYFRAME` logo após conectar. Se o canal for recusado sem nenhum quadro, o PC espera
+  ≥ 2 s (dobrando até 10 s) antes de tentar de novo.
+* `seq` conta quadros codificados: um salto seguido de quadro-chave é normal (quadros descartados).
+* Bytes a mais no fim de qualquer mensagem são ignorados (permite estender campos no futuro).
 * H.264 **Constrained Baseline**, sem quadros B, intervalo de quadro-chave de 2 s, modo de baixa latência.
 * Baixa latência: o celular nunca acumula fila. Se o envio atrasa (mais de ~2 quadros na fila), descarta
   quadros não-chave até o próximo quadro-chave (que pede na hora) e reduz o bitrate; volta a subir

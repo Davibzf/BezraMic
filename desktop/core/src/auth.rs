@@ -19,6 +19,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const LABEL_CLIENT: &[u8] = b"BZMC-C";
 pub const LABEL_SERVER: &[u8] = b"BZMC-S";
+/// Canal de vídeo (desde 1.3.0).
+pub const LABEL_VIDEO: &[u8] = b"BZMC-V";
 
 fn mac(pin: &str, label: &[u8], a: &[u8; NONCE_LEN], b: &[u8; NONCE_LEN]) -> HmacSha256 {
     let mut m = HmacSha256::new_from_slice(pin.trim().as_bytes()).expect("HMAC aceita qualquer chave");
@@ -43,6 +45,25 @@ pub fn verify_server(pin: &str, nonce_client: &[u8; NONCE_LEN], nonce_server: &[
 
 pub fn verify_client(pin: &str, nonce_server: &[u8; NONCE_LEN], nonce_client: &[u8; NONCE_LEN], got: &[u8; MAC_LEN]) -> bool {
     mac(pin, LABEL_CLIENT, nonce_server, nonce_client).verify_slice(got).is_ok()
+}
+
+fn video_hmac(pin: &str, nonce_server: &[u8; NONCE_LEN], nonce_client: &[u8; NONCE_LEN], session_id: u32) -> HmacSha256 {
+    let mut m = mac(pin, LABEL_VIDEO, nonce_server, nonce_client);
+    m.update(&session_id.to_le_bytes());
+    m
+}
+
+/// Prova do canal de vídeo: `HMAC-SHA256(PIN, "BZMC-V" ‖ nonce_cel ‖ nonce_pc ‖ u32 sessão LE)`.
+///
+/// Amarra o canal à sessão de controle já autenticada: sem o PIN não se abre um canal de vídeo,
+/// e uma prova gravada não serve para outra sessão (nonces e id de sessão mudam a cada conexão).
+pub fn video_mac(pin: &str, nonce_server: &[u8; NONCE_LEN], nonce_client: &[u8; NONCE_LEN], session_id: u32) -> [u8; MAC_LEN] {
+    video_hmac(pin, nonce_server, nonce_client, session_id).finalize().into_bytes().into()
+}
+
+/// Lado do celular (simulador): comparação em tempo constante.
+pub fn verify_video(pin: &str, nonce_server: &[u8; NONCE_LEN], nonce_client: &[u8; NONCE_LEN], session_id: u32, got: &[u8; MAC_LEN]) -> bool {
+    video_hmac(pin, nonce_server, nonce_client, session_id).verify_slice(got).is_ok()
 }
 
 /// Nonce de 128 bits do gerador do sistema operacional (CSPRNG, sem estado que possa
@@ -85,6 +106,23 @@ mod tests {
         let hex: String = client_mac("123456", &ns, &nc).iter().map(|b| format!("{b:02x}")).collect();
         // fixado: se mudar, o PC deixa de conversar com o celular
         assert_eq!(hex, "03418ebce5925342afcfdddc3b2ed71d96c15671c006e56c7c52c7a80454ed6a");
+    }
+
+    /// Vetor fixo do canal de vídeo — o mesmo valor é verificado no teste do Android.
+    #[test]
+    fn video_known_vector() {
+        let nonce_cel = [0x11u8; 16];
+        let nonce_pc = [0x22u8; 16];
+        let m = video_mac("482913", &nonce_cel, &nonce_pc, 0x0102_0304);
+        let hex: String = m.iter().map(|b| format!("{b:02x}")).collect();
+        println!("mac_v = {hex}");
+        assert_eq!(hex, "1bf7025b804c4baf9b805401303bdbd6e209d8dfdbbed24c83c19cca4903b74e");
+        assert!(verify_video("482913", &nonce_cel, &nonce_pc, 0x0102_0304, &m));
+        assert!(!verify_video("482913", &nonce_cel, &nonce_pc, 0x0102_0305, &m), "outra sessão");
+        assert!(!verify_video("482914", &nonce_cel, &nonce_pc, 0x0102_0304, &m), "outro PIN");
+        assert!(!verify_video("482913", &nonce_pc, &nonce_cel, 0x0102_0304, &m), "nonces trocados");
+        // rótulo próprio: não coincide com as provas do controle
+        assert_ne!(m, client_mac("482913", &nonce_cel, &nonce_pc));
     }
 
     #[test]

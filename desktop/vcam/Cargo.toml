@@ -1,0 +1,26 @@
+[package]
+name = "bezra-mic-vcam"
+description = "Bezra Mic: câmera virtual \"Bezra Cam\" (DirectShow no Windows, v4l2loopback no Linux)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+log = "0.4"
+libloading = "0.8"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Registry",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+log = "0.4"
+libc = "0.2"

@@ -47,6 +47,55 @@ object Protocol {
     const val NOTICE_ERROR = 2
     const val BYE = 0x3F
 
+    // ------------------------------------------------------------- câmera (desde 1.3.0)
+
+    const val VIDEO_PORT = 48652
+    /** `HELLO.flags` bit0: o celular tem câmera e entende as mensagens de vídeo. */
+    const val CAP_VIDEO = 1
+    /** Resposta de descoberta: `flags` bit1. */
+    const val DISCOVERY_BUSY = 1
+    const val DISCOVERY_CAP_VIDEO = 2
+
+    const val MEDIA_QUERY = 0x40
+    const val MEDIA_CAPS = 0x41
+    const val MEDIA_SET = 0x42
+    const val VIDEO_STATUS = 0x43
+    const val KEYFRAME = 0x44
+    const val CLOCK = 0x45
+    const val CLOCK_REPLY = 0x46
+
+    const val VIDEO_CONFIG = 0x50
+    const val VIDEO_FRAME = 0x51
+    /** Maior quadro do canal de vídeo (`len` inclui o tipo). */
+    const val MAX_VIDEO_FRAME = 4 * 1024 * 1024
+    /** `"BZV1" ‖ u32 sessão ‖ [32] mac_v`. */
+    const val VIDEO_HELLO_LEN = 4 + 4 + MAC_LEN
+
+    const val MAX_CAMERAS = 16
+    const val MAX_SIZES = 12
+
+    // MEDIA_CAPS.flags
+    const val CAPS_CAMERA_PERMISSION = 1
+    const val CAPS_VIDEO_AVAILABLE = 2
+    // câmera: lado
+    const val FACING_FRONT = 0
+    const val FACING_BACK = 1
+    const val FACING_EXTERNAL = 2
+    const val CAMERA_TORCH = 1
+    // MEDIA_SET
+    const val MEDIA_AUDIO = 1
+    const val MEDIA_VIDEO = 2
+    const val OPT_TORCH = 1
+    // VIDEO_STATUS.estado
+    const val VIDEO_OFF = 0
+    const val VIDEO_STARTING = 1
+    const val VIDEO_STREAMING = 2
+    const val VIDEO_ERROR = 3
+    // VIDEO_CONFIG / VIDEO_FRAME
+    const val CODEC_H264 = 1
+    const val VCFG_MIRROR = 1
+    const val VFRAME_KEY = 1
+
     const val FLAG_SILENT = 1
     const val FLAG_HAS_PREV = 2
     const val FLAG_PREV_SILENT = 4
@@ -66,14 +115,32 @@ object Protocol {
 
     private val LABEL_CLIENT = "BZMC-C".toByteArray(Charsets.US_ASCII)
     private val LABEL_SERVER = "BZMC-S".toByteArray(Charsets.US_ASCII)
+    private val LABEL_VIDEO = "BZMC-V".toByteArray(Charsets.US_ASCII)
+    val VIDEO_MAGIC = "BZV1".toByteArray(Charsets.US_ASCII)
 
-    private fun hmac(pin: String, label: ByteArray, a: ByteArray, b: ByteArray): ByteArray {
+    private fun hmac(pin: String, label: ByteArray, a: ByteArray, b: ByteArray, extra: ByteArray? = null): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(pin.trim().toByteArray(Charsets.UTF_8).let { if (it.isEmpty()) ByteArray(1) else it }, "HmacSHA256"))
         mac.update(label)
         mac.update(a)
         mac.update(b)
+        if (extra != null) mac.update(extra)
         return mac.doFinal()
+    }
+
+    /** `mac_v = HMAC-SHA256(PIN, "BZMC-V" ‖ nonce_cel ‖ nonce_pc ‖ u32 sessão)` — prova do canal de vídeo. */
+    fun videoMac(pin: String, nonceServer: ByteArray, nonceClient: ByteArray, sessionId: Int): ByteArray {
+        val sid = ByteArray(4).also { writeU32(it, 0, sessionId) }
+        return hmac(pin, LABEL_VIDEO, nonceServer, nonceClient, sid)
+    }
+
+    /** `"BZV1" ‖ u32 sessão ‖ mac_v` (o que o PC envia ao abrir o canal de vídeo). */
+    fun videoHello(sessionId: Int, mac: ByteArray): ByteArray {
+        val b = ByteArray(VIDEO_HELLO_LEN)
+        System.arraycopy(VIDEO_MAGIC, 0, b, 0, 4)
+        writeU32(b, 4, sessionId)
+        System.arraycopy(mac, 0, b, 8, MAC_LEN)
+        return b
     }
 
     fun clientMac(pin: String, nonceServer: ByteArray, nonceClient: ByteArray) = hmac(pin, LABEL_CLIENT, nonceServer, nonceClient)
@@ -119,8 +186,8 @@ object Protocol {
         return out.toByteArray()
     }
 
-    fun hello(deviceId: ByteArray, nonce: ByteArray, name: String) =
-        Writer(HELLO, 300).u16(VERSION).u16(0).bytes(deviceId).bytes(nonce).str8(name).finish()
+    fun hello(deviceId: ByteArray, nonce: ByteArray, name: String, flags: Int = 0) =
+        Writer(HELLO, 300).u16(VERSION).u16(flags).bytes(deviceId).bytes(nonce).str8(name).finish()
 
     fun authOk(mac: ByteArray, sessionId: Int, redundancy: Boolean) =
         Writer(AUTH_OK).bytes(mac).u32(sessionId).u32(SAMPLE_RATE).u8(1).u16(FRAME_SAMPLES).u8(0).u8(if (redundancy) 1 else 0).finish()
@@ -158,6 +225,121 @@ object Protocol {
         fun str8(): String { val n = u8(); need(n); val s = String(b, pos, n, Charsets.UTF_8); pos += n; return s }
     }
 
+    // ------------------------------------------------------------- mensagens de câmera
+
+    data class SizeCap(val width: Int, val height: Int, val maxFps: Int)
+
+    data class CameraCap(
+        val id: String,
+        val facing: Int,
+        val label: String,
+        val torch: Boolean,
+        val sizes: List<SizeCap>,
+    )
+
+    data class MediaCaps(val cameraPermission: Boolean, val videoAvailable: Boolean, val cameras: List<CameraCap>)
+
+    fun mediaCaps(c: MediaCaps): ByteArray {
+        val cams = c.cameras.take(MAX_CAMERAS)
+        // pior caso por câmera: 2 str8 de 255 + 3 bytes + 12 tamanhos de 5 bytes
+        val w = Writer(MEDIA_CAPS, 2 + cams.size * (256 * 2 + 3 + MAX_SIZES * 5))
+        w.u8((if (c.cameraPermission) CAPS_CAMERA_PERMISSION else 0) or (if (c.videoAvailable) CAPS_VIDEO_AVAILABLE else 0))
+        w.u8(cams.size)
+        for (cam in cams) {
+            val sizes = cam.sizes.take(MAX_SIZES)
+            w.str8(cam.id).u8(cam.facing).str8(cam.label).u8(if (cam.torch) CAMERA_TORCH else 0).u8(sizes.size)
+            for (s in sizes) w.u16(s.width).u16(s.height).u8(s.maxFps.coerceIn(1, 255))
+        }
+        return w.finish()
+    }
+
+    fun parseMediaCaps(frame: ByteArray, len: Int): MediaCaps {
+        val r = Reader(frame, 1, len)
+        val flags = r.u8()
+        val n = r.u8()
+        if (n > MAX_CAMERAS) throw IOException("câmeras demais ($n)")
+        val cams = List(n) {
+            val id = r.str8()
+            val facing = r.u8()
+            val label = r.str8()
+            val cf = r.u8()
+            val ns = r.u8()
+            if (ns > MAX_SIZES) throw IOException("tamanhos demais ($ns)")
+            CameraCap(id, facing, label, cf and CAMERA_TORCH != 0, List(ns) { SizeCap(r.u16(), r.u16(), r.u8()) })
+        }
+        return MediaCaps(flags and CAPS_CAMERA_PERMISSION != 0, flags and CAPS_VIDEO_AVAILABLE != 0, cams)
+    }
+
+    /** Pedido do PC: o que transmitir. `kbps == 0` = automático. */
+    data class MediaSet(
+        val media: Int,
+        val cameraId: String,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val kbps: Int,
+        val options: Int,
+    ) {
+        val audio get() = media and MEDIA_AUDIO != 0
+        val video get() = media and MEDIA_VIDEO != 0
+        val torch get() = options and OPT_TORCH != 0
+    }
+
+    fun mediaSet(m: MediaSet) = Writer(MEDIA_SET, 1 + 256 + 2 + 2 + 1 + 2 + 1)
+        .u8(m.media).str8(m.cameraId).u16(m.width).u16(m.height).u8(m.fps).u16(m.kbps).u8(m.options).finish()
+
+    fun parseMediaSet(frame: ByteArray, len: Int): MediaSet {
+        val r = Reader(frame, 1, len)
+        return MediaSet(r.u8(), r.str8(), r.u16(), r.u16(), r.u8(), r.u16(), r.u8())
+    }
+
+    data class VideoStatus(val state: Int, val cameraId: String, val width: Int, val height: Int, val fps: Int, val message: String)
+
+    fun videoStatus(v: VideoStatus) = Writer(VIDEO_STATUS, 1 + 256 + 2 + 2 + 1 + 256)
+        .u8(v.state).str8(v.cameraId).u16(v.width).u16(v.height).u8(v.fps.coerceIn(0, 255)).str8(v.message).finish()
+
+    fun parseVideoStatus(frame: ByteArray, len: Int): VideoStatus {
+        val r = Reader(frame, 1, len)
+        return VideoStatus(r.u8(), r.str8(), r.u16(), r.u16(), r.u8(), r.str8())
+    }
+
+    fun mediaQuery() = Writer(MEDIA_QUERY, 0).finish()
+    fun keyframe() = Writer(KEYFRAME, 0).finish()
+    fun clock(tPc: Long) = Writer(CLOCK).u64(tPc).finish()
+    fun clockReply(tPc: Long, tCel: Long) = Writer(CLOCK_REPLY).u64(tPc).u64(tCel).finish()
+
+    /** `VIDEO_CONFIG`: cabeçalho fixo + SPS/PPS em Annex B. */
+    fun videoConfig(width: Int, height: Int, rotation: Int, mirror: Boolean, fps: Int, spsPps: ByteArray): ByteArray {
+        val w = Writer(VIDEO_CONFIG, 1 + 2 + 2 + 2 + 1 + 1 + spsPps.size)
+        w.u8(CODEC_H264).u16(width).u16(height).u16(rotation).u8(if (mirror) VCFG_MIRROR else 0).u8(fps.coerceIn(0, 255)).bytes(spsPps)
+        return w.finish()
+    }
+
+    data class VideoConfig(val codec: Int, val width: Int, val height: Int, val rotation: Int, val mirror: Boolean, val fps: Int, val spsPps: ByteArray)
+
+    fun parseVideoConfig(frame: ByteArray, len: Int): VideoConfig {
+        val r = Reader(frame, 1, len)
+        val codec = r.u8(); val w = r.u16(); val h = r.u16(); val rot = r.u16(); val f = r.u8(); val fps = r.u8()
+        return VideoConfig(codec, w, h, rot, f and VCFG_MIRROR != 0, fps, frame.copyOfRange(1 + 9, len))
+    }
+
+    /** Tamanho do cabeçalho de `VIDEO_FRAME` antes da unidade de acesso: len, tipo, seq, ts, flags. */
+    const val VIDEO_FRAME_HEADER = 4 + 1 + 4 + 8 + 1
+
+    /**
+     * Monta `VIDEO_FRAME` num único array (sem cópias extras): `prefix` (SPS/PPS, opcional) e
+     * depois `au` (`auLen` bytes de `au` a partir da posição atual — o buffer do codificador).
+     */
+    fun videoFrame(seq: Int, tsUs: Long, key: Boolean, prefix: ByteArray?, au: ByteBuffer, auLen: Int): ByteArray {
+        val pre = prefix?.size ?: 0
+        val out = ByteArray(VIDEO_FRAME_HEADER + pre + auLen)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(out.size - 4).put(VIDEO_FRAME.toByte()).putInt(seq).putLong(tsUs).put((if (key) VFRAME_KEY else 0).toByte())
+        if (prefix != null) bb.put(prefix)
+        au.get(out, VIDEO_FRAME_HEADER + pre, auLen)
+        return out
+    }
+
     data class Auth(val version: Int, val nonce: ByteArray, val mac: ByteArray, val transport: Int, val name: String)
 
     fun parseAuth(frame: ByteArray, len: Int): Auth {
@@ -165,11 +347,12 @@ object Protocol {
         return Auth(r.u16(), r.bytes(NONCE_LEN), r.bytes(MAC_LEN), r.u8(), r.str8())
     }
 
-    fun discoveryReply(deviceId: ByteArray, name: String, busy: Boolean): ByteArray {
+    fun discoveryReply(deviceId: ByteArray, name: String, busy: Boolean, video: Boolean = false): ByteArray {
         val n = truncateUtf8(name, 255)
+        val flags = (if (busy) DISCOVERY_BUSY else 0) or (if (video) DISCOVERY_CAP_VIDEO else 0)
         val bb = ByteBuffer.allocate(4 + 2 + 2 + 1 + DEVICE_ID_LEN + 1 + n.size).order(ByteOrder.LITTLE_ENDIAN)
         bb.put(DISCOVER_REPLY).putShort(VERSION.toShort()).putShort(TCP_PORT.toShort())
-            .put((if (busy) 1 else 0).toByte()).put(deviceId).put(n.size.toByte()).put(n)
+            .put(flags.toByte()).put(deviceId).put(n.size.toByte()).put(n)
         return bb.array()
     }
 

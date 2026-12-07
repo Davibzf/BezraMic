@@ -1,6 +1,10 @@
 mod engine;
+#[cfg(test)]
+mod e2e_tests;
+mod preview;
 mod settings;
 mod updater;
+mod vcam;
 mod vmic;
 
 use std::sync::Arc;
@@ -91,6 +95,69 @@ fn create_virtual_mic(e: Eng) -> Result<(), String> {
 #[tauri::command(async)]
 fn install_virtual_mic(e: Eng) -> Result<String, String> {
     e.install_windows_virtual_mic().map(String::from)
+}
+
+// ------------------------------------------------------------ câmera
+
+#[tauri::command]
+fn set_media_mode(e: Eng, mode: String) -> Result<(), String> {
+    e.set_media_mode(&mode)
+}
+
+#[tauri::command]
+fn set_camera(e: Eng, id: String) -> Result<(), String> {
+    e.set_camera(&id)
+}
+
+#[tauri::command]
+fn set_video_format(e: Eng, resolution: String, fps: u8, kbps: u16) -> Result<(), String> {
+    e.set_video_format(&resolution, fps, kbps)
+}
+
+#[tauri::command]
+fn set_mirror(e: Eng, mode: String) -> Result<(), String> {
+    e.set_mirror(&mode)
+}
+
+#[tauri::command]
+fn set_torch(e: Eng, on: bool) -> Result<(), String> {
+    e.set_torch(on)
+}
+
+#[tauri::command]
+fn set_av_sync(e: Eng, on: bool) -> Result<(), String> {
+    e.set_av_sync(on)
+}
+
+#[tauri::command]
+fn request_keyframe(e: Eng) -> bool {
+    e.request_keyframe()
+}
+
+#[tauri::command]
+fn refresh_cameras(e: Eng) -> Result<(), String> {
+    e.refresh_cameras()
+}
+
+#[tauri::command(async)]
+fn set_vcam(e: Eng, enabled: bool, height: Option<u16>) -> Result<(), String> {
+    e.set_vcam(enabled, height)
+}
+
+#[tauri::command(async)]
+fn install_vcam(e: Eng) -> Result<String, String> {
+    e.install_vcam()
+}
+
+/// Prévia ao vivo: as mensagens binárias chegam pelo `channel` (formato em `preview.rs`).
+#[tauri::command]
+fn preview_start(e: Eng, channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>, codec: String, max_width: Option<u32>, max_fps: Option<u32>) -> Result<(), String> {
+    e.inner().start_preview(channel, &codec, max_width.unwrap_or(640), max_fps.unwrap_or(20))
+}
+
+#[tauri::command]
+fn preview_stop(e: Eng) {
+    e.stop_preview()
 }
 
 #[tauri::command]
@@ -280,7 +347,19 @@ pub fn run() {
             open_logs,
             open_link,
             hide_window,
-            quit_app
+            quit_app,
+            set_media_mode,
+            set_camera,
+            set_video_format,
+            set_mirror,
+            set_torch,
+            set_av_sync,
+            request_keyframe,
+            refresh_cameras,
+            set_vcam,
+            install_vcam,
+            preview_start,
+            preview_stop
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o Bezra Mic");

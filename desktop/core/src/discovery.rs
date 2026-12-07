@@ -28,6 +28,8 @@ pub struct FoundDevice {
     pub name: String,
     pub addr: SocketAddr,
     pub busy: bool,
+    /// O app do celular tem câmera (1.3.0+): dá para usar como webcam.
+    pub cap_video: bool,
     pub last_seen: Instant,
 }
 
@@ -132,7 +134,7 @@ fn record(map: &mut HashMap<String, FoundDevice>, from: SocketAddr, r: Discovery
             log::warn!("descoberta: {id} respondeu de {addr}, mas já está ativo em {}; ignorando", d.addr);
             return;
         }
-        *d = FoundDevice { id, name, addr, busy: r.busy, last_seen: now };
+        *d = FoundDevice { id, name, addr, busy: r.busy, cap_video: r.cap_video, last_seen: now };
         return;
     }
     if map.len() >= MAX_DEVICES {
@@ -141,7 +143,7 @@ fn record(map: &mut HashMap<String, FoundDevice>, from: SocketAddr, r: Discovery
             return;
         }
     }
-    map.insert(id.clone(), FoundDevice { id, name, addr, busy: r.busy, last_seen: now });
+    map.insert(id.clone(), FoundDevice { id, name, addr, busy: r.busy, cap_video: r.cap_video, last_seen: now });
 }
 
 #[cfg(test)]
@@ -149,7 +151,7 @@ mod tests {
     use super::*;
 
     fn reply(id: u8, port: u16, name: &str) -> DiscoveryReply {
-        DiscoveryReply { version: 1, tcp_port: port, busy: false, device_id: [id; 8], name: name.into() }
+        DiscoveryReply { version: 1, tcp_port: port, busy: false, cap_video: false, device_id: [id; 8], name: name.into() }
     }
 
     fn from(ip: &str) -> SocketAddr {

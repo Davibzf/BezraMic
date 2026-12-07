@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">Bezra Mic</h1>
-<p align="center"><b>Seu celular, microfone do PC.</b><br/>Por Wi-Fi ou cabo USB, com latência de dezenas de milissegundos.</p>
+<p align="center"><b>Seu celular, microfone e webcam do PC.</b><br/>Por Wi-Fi ou cabo USB, com latência de dezenas de milissegundos.</p>
 <p align="center"><sub>Bezratech · Software · IA · Cibersegurança</sub></p>
 
 <p align="center">
@@ -21,19 +21,21 @@ Dois apps que trabalham juntos:
 | **Bezra Mic para PC** | Windows 10/11 (também Linux e macOS) | Rust + Tauri 2, interface em HTML/CSS/JS puro |
 | **Bezra Mic para Android** | Android 8.0+ | Kotlin + Jetpack Compose |
 
-O celular captura a voz e transmite ao vivo para o PC; o PC entrega o áudio a um **microfone virtual**, que
-aparece em qualquer app (Discord, OBS, Meet, Zoom, WhatsApp Desktop, jogos…) como um microfone comum.
+O celular captura a voz (e, desde a 1.3.0, a imagem da câmera) e transmite ao vivo para o PC; o PC entrega o
+áudio a um **microfone virtual** e o vídeo à **câmera virtual Bezra Cam**, que aparecem em qualquer app (Discord,
+OBS, Meet, Zoom, Teams, WhatsApp Desktop, jogos…) como um microfone e uma webcam comuns.
 
-**Destaques:** áudio de 48 kHz sem compressão · Wi-Fi ou cabo USB · **redução de ruído por IA** com 4 níveis ·
-**atualização automática** pelo próprio app · microfone virtual **VB-CABLE instalado automaticamente** no Windows ·
-pareamento seguro por PIN. Tudo grátis em **https://bezramic.vercel.app**.
+**Destaques:** áudio de 48 kHz sem compressão · **webcam** com qualquer câmera do celular, até 1080p e 60 fps ·
+modos Áudio, Câmera ou Áudio + Câmera · Wi-Fi ou cabo USB · **redução de ruído por IA** com 4 níveis ·
+**atualização automática** pelo próprio app · microfone virtual **VB-CABLE instalado automaticamente** e câmera
+**Bezra Cam** inclusa no Windows · pareamento seguro por PIN. Tudo grátis em **https://bezramic.vercel.app**.
 
 ## Como usar
 
 1. **No celular:** abra o Bezra Mic e toque no botão grande para ativar. Ele mostra o IP e um PIN de 6 dígitos.
 2. **No PC:** o celular aparece sozinho em *Celulares na rede*. Clique em **Conectar** e digite o PIN
    (só na primeira vez — depois ele conecta sozinho sempre que os dois estiverem na mesma rede).
-3. **Nos seus apps:** escolha **CABLE Output** como microfone.
+3. **Nos seus apps:** escolha **CABLE Output** como microfone (e **Bezra Cam** como câmera, se usar a webcam).
 
 ### Por cabo USB
 
@@ -54,6 +56,51 @@ pareamento seguro por PIN. Tudo grátis em **https://bezramic.vercel.app**.
 Por que um driver à parte? Criar um microfone no Windows exige um driver de kernel assinado digitalmente.
 O VB-CABLE é o padrão de mercado, gratuito e assinado. A licença não permite embuti-lo no instalador, então o
 Bezra Mic o baixa do site oficial na hora de instalar (`desktop/src-tauri/resources/windows/install-virtual-mic.ps1`).
+
+## Câmera / webcam
+
+Desde a 1.3.0 o celular também vira webcam do PC, pelo Wi-Fi ou pelo cabo USB, do mesmo jeito que o microfone.
+
+1. **No PC:** no cartão **Câmera**, escolha o modo: **Áudio**, **Câmera** ou **Áudio + Câmera**. A troca é ao vivo,
+   sem reconectar.
+2. **Escolha a câmera:** frontal, traseira, grande-angular, teleobjetiva ou externa — o celular lista as dele com
+   nomes fáceis (ex.: “Traseira · grande-angular”). Ajuste resolução (480p / 720p / 1080p), fps (30 ou 60, se a
+   câmera suportar) e qualidade (automática por padrão).
+3. **Nos seus apps:** escolha **Bezra Cam** como câmera no Zoom, Google Meet, Teams, Discord, OBS…
+
+No celular, na primeira vez, permita o acesso à câmera (é opcional: sem ele o áudio continua funcionando). O app
+mostra o que está sendo transmitido, uma prévia pequena ao vivo e o atalho **Trocar câmera**; a transmissão
+continua com a tela apagada.
+
+O cartão **Câmera** do PC tem prévia ao vivo (decodificação por hardware via WebCodecs) com fps, latência e
+resolução na tela, espelhamento (automático / sim / não), lanterna (quando o celular tem flash) e
+**Sincronizar vídeo com áudio**, que atrasa a Bezra Cam para a boca casar com a voz do microfone.
+
+### Bezra Cam (câmera virtual)
+
+Ela liga sozinha na primeira vez que você escolhe um modo com câmera. A saída tem tamanho fixo (1280×720 ou 1080p,
+com tarjas pretas), então trocar a câmera, a resolução ou girar o celular não quebra o app que está assistindo.
+
+| Sistema | Como |
+|---|---|
+| Windows | Já vem no instalador, sem download extra. Aparece nos apps que usam câmeras DirectShow (Zoom, Discord, OBS, Teams, Google Meet no Chrome/Edge…). Não aparece no app **Câmera** do Windows, que só usa Media Foundation. |
+| Linux | Pelo **v4l2loopback** (pacote `v4l2loopback-dkms`). Crie a câmera com o comando abaixo. |
+| macOS | Ainda não disponível. Use a prévia do app e capture a janela no OBS. |
+
+```bash
+sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="Bezra Cam" exclusive_caps=1
+```
+
+(`exclusive_caps=1` é necessário para o Chrome/Chromium listar a câmera.)
+
+### Qualidade e latência do vídeo
+
+* **H.264 pelo codificador de hardware do celular**, em modo de baixa latência (Constrained Baseline, sem quadros B).
+* **480p, 720p ou 1080p**, a 30 ou 60 fps quando a câmera suporta.
+* **Qualidade automática com controle de congestionamento:** se a rede aperta, o celular descarta quadros velhos e
+  baixa o bitrate em vez de acumular atraso.
+* **Latência medida** da captura ao quadro decodificado no PC: cerca de **17 ms** (mediana) em 720p30, num teste em
+  rede local com celular simulado. A latência real depende do celular e do Wi-Fi.
 
 ## Qualidade e latência
 
@@ -78,6 +125,31 @@ de 10 ms do protocolo. O celular continua mandando o áudio original. Quatro ní
 | **IA** (padrão) | filtro de graves + RNNoise completo: ventilador, ar-condicionado, trânsito, chiado |
 | Máxima | IA + portão guiado pela detecção de voz: silencia entre as falas (teclado, cliques) |
 
+## Portas
+
+| Porta | Protocolo | Uso |
+|---|---|---|
+| 48650 | TCP | controle e pareamento |
+| 48650 | UDP | áudio |
+| 48651 | UDP | descoberta na rede |
+| 48652 | TCP | vídeo (desde 1.3.0) |
+
+O celular é o servidor e o PC só faz conexões de saída, então o Windows não pede regra de firewall. Pelo cabo USB, o
+PC encaminha pelo ADB tanto a 48650 quanto a 48652. Detalhes em [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+
+## Problemas comuns
+
+* **A câmera não aparece no PC:** permita o acesso à câmera no celular (Configurações → Apps → Bezra Mic →
+  Permissões → Câmera) e escolha de novo o modo no PC.
+* **“Atualize o app do celular para usar a câmera”:** o celular (ou o PC) está numa versão anterior à 1.3.0. Versões
+  antigas continuam funcionando só com áudio; atualize pelo próprio app (cartão “Nova versão” no Android, faixa
+  “Atualizar agora” no PC).
+* **A câmera está em uso por outro app:** o Android só deixa um app usar a câmera por vez. Feche o app de câmera,
+  videochamada ou lanterna no celular e escolha o modo de novo no PC.
+* **A Bezra Cam não aparece no app:** feche e reabra o app (Zoom, Discord…) depois de ativar a câmera. No Windows,
+  ela não aparece no app **Câmera** do sistema (só em apps DirectShow); no Linux, confira se o v4l2loopback está
+  carregado; no Chrome/Meet, use `exclusive_caps=1`.
+
 ## Atualizações
 
 Os dois apps se atualizam sozinhos a partir da última Release do GitHub:
@@ -99,10 +171,11 @@ usa uma chave temporária e a atualização no celular exige reinstalar.
 **PC** — descoberta automática · pareamento por PIN com reconexão automática · troca de IP transparente ·
 mudo global (**Ctrl+Shift+M**, funciona com a janela escondida) · bandeja do sistema · retorno (ouvir a si mesmo) ·
 ganho · medidor de nível e forma de onda ao vivo · estatísticas (latência, RTT, jitter, buffer, perda, taxa) ·
-redução de ruído por IA (4 níveis) · atualização automática · tema escuro e claro · instância única · inicia minimizado (opcional).
+redução de ruído por IA (4 níveis) · webcam com prévia ao vivo, overlay de fps/latência e câmera virtual Bezra Cam ·
+atualização automática · tema escuro e claro · instância única · inicia minimizado (opcional).
 
 **Android** — serviço em primeiro plano (funciona com a tela apagada) · microfone ligado só durante a
-transmissão · 4 modos de captura (Voz natural, Estúdio sem processamento, Chamada com cancelamento de eco, Ambiente) ·
+transmissão · webcam com todas as câmeras do aparelho, prévia ao vivo e atalho “Trocar câmera” · 4 modos de captura (Voz natural, Estúdio sem processamento, Chamada com cancelamento de eco, Ambiente) ·
 supressão de ruído e ganho automático do aparelho · ganho manual · mudo pela notificação · bateria enviada ao PC ·
 bloqueio contra força bruta do PIN.
 
@@ -110,7 +183,8 @@ bloqueio contra força bruta do PIN.
 
 O PIN nunca trafega: os dois lados se autenticam por desafio-resposta HMAC-SHA256 e o PC recusa um
 “celular” que não comprove o PIN. Após 5 PINs errados o celular bloqueia por 30 s. O áudio **não é cifrado**:
-use em redes de confiança ou pelo cabo. Detalhes em [`docs/PROTOCOL.md`](docs/PROTOCOL.md); modelo de ameaças e
+use em redes de confiança ou pelo cabo. O canal de vídeo (TCP 48652) é autenticado com o mesmo PIN e as tentativas
+erradas contam para o mesmo bloqueio; como o áudio, o vídeo também **não é cifrado** na rede local. Detalhes em [`docs/PROTOCOL.md`](docs/PROTOCOL.md); modelo de ameaças e
 como relatar falhas em [`SECURITY.md`](SECURITY.md) (não abra issue pública para falhas de segurança).
 
 ## Instaladores
@@ -171,11 +245,13 @@ Abrir `desktop/ui/index.html` direto no navegador mostra a interface em modo dem
 desktop/
   core/        núcleo Rust: protocolo, autenticação, sessão, jitter buffer/PLC/deriva, saída de áudio, descoberta, ADB
   src-tauri/   app Tauri: orquestração, bandeja, atalho global, preferências
+  vcam/        câmera virtual Bezra Cam (DirectShow no Windows, v4l2loopback no Linux)
   ui/          interface (HTML/CSS/JS, fontes Sora/Onest/JetBrains Mono embutidas)
 android/
   app/src/main/java/br/com/bezratech/mic/
     audio/     captura (AudioRecord, 48 kHz, quadros de 10 ms)
     net/       protocolo e servidor (TCP/UDP/descoberta)
+    video/     câmera e codificador H.264
     service/   serviço em primeiro plano
     ui/        Jetpack Compose
 docs/PROTOCOL.md

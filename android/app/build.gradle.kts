@@ -24,8 +24,8 @@ android {
         applicationId = "br.com.bezratech.mic"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.2.0"
+        versionCode = 7
+        versionName = "1.3.0"
     }
 
     signingConfigs {
@@ -77,6 +77,7 @@ android {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
             it.environment("BEZRA_PROBE", System.getenv("BEZRA_PROBE") ?: "")
+            it.environment("BEZRA_VIDEO_PROBE", System.getenv("BEZRA_VIDEO_PROBE") ?: "")
             it.environment("BEZRA_PROBE_SECS", System.getenv("BEZRA_PROBE_SECS") ?: "3")
             it.environment("BEZRA_SERVE_SECS", System.getenv("BEZRA_SERVE_SECS") ?: "0")
             it.environment("BEZRA_SERVE_LOG", System.getenv("BEZRA_SERVE_LOG") ?: "/tmp/bezra-serve.log")

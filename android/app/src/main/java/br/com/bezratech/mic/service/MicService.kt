@@ -1,5 +1,6 @@
 package br.com.bezratech.mic.service
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -32,13 +34,21 @@ import br.com.bezratech.mic.state.MicSettings
 import br.com.bezratech.mic.state.MicState
 import br.com.bezratech.mic.state.NetAddress
 import br.com.bezratech.mic.state.Phase
+import br.com.bezratech.mic.state.VideoUi
+import br.com.bezratech.mic.video.CameraCatalog
+import br.com.bezratech.mic.video.VideoController
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
 /**
- * Serviço em primeiro plano (tipo microfone): mantém o servidor ativo com a tela apagada,
- * segura Wi-Fi em modo de baixa latência e só liga o microfone enquanto um PC estiver
- * conectado — o indicador de microfone do Android aparece apenas durante a transmissão.
+ * Serviço em primeiro plano (tipo microfone, e câmera quando permitida): mantém o servidor ativo
+ * com a tela apagada, segura Wi-Fi em modo de baixa latência e só liga o microfone e a câmera
+ * enquanto um PC estiver conectado e pedir — os indicadores do Android aparecem só durante a
+ * transmissão.
+ *
+ * Android 14+: a câmera só pode ser aberta em segundo plano se o serviço foi iniciado (com o app
+ * na tela) já com o tipo câmera. Por isso o tipo entra no startForeground sempre que a permissão
+ * existe, e é acrescentado na hora em que o usuário concede a permissão com o serviço ligado.
  */
 class MicService : Service(), MicServer.Listener {
 
@@ -52,6 +62,8 @@ class MicService : Service(), MicServer.Listener {
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var streamStart = 0L
     private var lastSettings: MicSettings? = null
+    @Volatile private var video: VideoController? = null
+    private var capabilities = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -64,15 +76,17 @@ class MicService : Service(), MicServer.Listener {
             ACTION_STOP -> { shutdown(); return START_NOT_STICKY }
             ACTION_MUTE -> { setMuted(!MicState.ui.value.muted); return START_NOT_STICKY }
             ACTION_SETTINGS -> { applySettings(); return START_NOT_STICKY }
+            ACTION_CAMERA_GRANTED -> { cameraGranted(); return START_NOT_STICKY }
+            ACTION_SWITCH_CAMERA -> { video?.switchCamera(); return START_NOT_STICKY }
         }
         if (server != null) return START_NOT_STICKY
         MicState.init(this)
         createChannel()
+        val hasCamera = CameraCatalog.hasAnyCamera(this)
+        capabilities = if (hasCamera) Protocol.CAP_VIDEO else 0
+        MicState.update { it.copy(hasCamera = hasCamera, cameraGranted = cameraPermission(), audioOn = true, video = VideoUi()) }
         try {
-            ServiceCompat.startForeground(
-                this, NOTIF_ID, buildNotification(),
-                if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
-            )
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(), foregroundTypes())
         } catch (e: Exception) {
             // Android 14+: sem a permissão de microfone, ou iniciado com o app em segundo plano,
             // o sistema recusa o serviço de microfone (SecurityException). Mostra o motivo em vez de fechar.
@@ -83,12 +97,17 @@ class MicService : Service(), MicServer.Listener {
         }
         acquireLocks()
         lastSettings = MicState.settings.value
+        if (hasCamera) {
+            video = runCatching { VideoController(this) { v -> videoChanged(v) } }
+                .onFailure { Log.e("BezraMic", "câmera indisponível", it) }.getOrNull()
+        }
         val s = MicServer(
             deviceId = MicState.deviceId(this),
             name = { MicState.settings.value?.deviceName ?: "Android" },
             pin = { MicState.ui.value.pin },
             redundancy = { MicState.settings.value?.redundancy ?: true },
             listener = this,
+            capabilities = { if (video != null) capabilities else 0 },
         )
         server = s
         // antes de start(): se a porta estiver ocupada, onServerError grava o erro por cima
@@ -108,11 +127,67 @@ class MicService : Service(), MicServer.Listener {
 
     override fun onClientDisconnected(reason: String) { main.post { clientDisconnected(reason) } }
 
+    override fun onMediaQuery(session: ClientSession) {
+        main.post {
+            val v = video
+            if (v == null) session.sendControl(Protocol.mediaCaps(Protocol.MediaCaps(cameraPermission(), false, emptyList())))
+            else v.sendCaps(session)
+        }
+    }
+
+    override fun onMediaSet(session: ClientSession, set: Protocol.MediaSet) { main.post { mediaSet(session, set) } }
+
+    /** O PC escolheu: só áudio, só câmera ou os dois. Um problema na câmera nunca derruba o áudio. */
+    private fun mediaSet(session: ClientSession, set: Protocol.MediaSet) {
+        if (session !== this.session || session.closed) return
+        capture?.micEnabled = set.audio
+        if (!set.audio) MicState.setLevel(0f)
+        MicState.update { it.copy(audioOn = set.audio) }
+        val v = video
+        if (v == null) {
+            val st = if (set.video) Protocol.VIDEO_ERROR else Protocol.VIDEO_OFF
+            session.sendControl(Protocol.videoStatus(Protocol.VideoStatus(st, "", 0, 0, 0, if (set.video) "Este celular não tem câmera disponível." else "")))
+        } else {
+            v.onMediaSet(set)
+        }
+        updateNotification()
+    }
+
+    private fun videoChanged(v: VideoUi) {
+        val old = MicState.ui.value.video
+        MicState.update { it.copy(video = v) }
+        if (old.state != v.state || old.cameraId != v.cameraId || old.width != v.width) updateNotification()
+    }
+
+    private fun cameraPermission() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    /** Tipos do serviço em primeiro plano: microfone sempre; câmera só com a permissão concedida. */
+    private fun foregroundTypes(): Int {
+        if (Build.VERSION.SDK_INT < 30) return 0
+        var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (cameraPermission() && CameraCatalog.hasAnyCamera(this)) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        return t
+    }
+
+    /** Permissão de câmera concedida com o serviço ligado (o app está na tela): acrescenta o tipo câmera. */
+    private fun cameraGranted() {
+        MicState.update { it.copy(cameraGranted = cameraPermission()) }
+        try {
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(), foregroundTypes())
+        } catch (e: Exception) {
+            Log.w("BezraMic", "não consegui acrescentar o tipo câmera ao serviço", e)
+        }
+    }
+
     private fun clientConnected(session: ClientSession) {
         // o serviço parou (ou a sessão já caiu) enquanto o aviso estava na fila
         if (server == null || session.closed) return
         this.session = session
         streamStart = System.currentTimeMillis()
+        // sessão nova começa só com áudio, como nas versões anteriores
+        video?.bind(session)
+        MicState.update { it.copy(audioOn = true) }
         // Nada aqui pode derrubar a conexão: qualquer erro vira um aviso na tela do PC.
         try {
             session.sendControl(Protocol.notice(Protocol.NOTICE_OK, "Bezra Mic Android ${appVersion()}"))
@@ -164,6 +239,7 @@ class MicService : Service(), MicServer.Listener {
     }.getOrNull() ?: "?"
 
     private fun clientDisconnected(reason: String) {
+        video?.unbind()
         capture?.stop()
         capture = null
         session = null
@@ -221,6 +297,7 @@ class MicService : Service(), MicServer.Listener {
             eng.stop()
             val n = newCapture(s, sess)
             n.muted = MicState.ui.value.muted
+            n.micEnabled = eng.micEnabled
             capture = n
             n.start(seq) // sequência contínua: o PC trata a troca como uma breve lacuna
             sendState()
@@ -299,6 +376,8 @@ class MicService : Service(), MicServer.Listener {
         main.removeCallbacks(ticker)
         capture?.stop()
         capture = null
+        video?.release()
+        video = null
         server?.stop()
         server = null
         session = null
@@ -308,7 +387,7 @@ class MicService : Service(), MicServer.Listener {
         runCatching { multicastLock?.release() }
         runCatching { wakeLock?.release() }
         MicState.setLevel(0f)
-        MicState.update { it.copy(phase = Phase.OFF, clientName = null, clientAddress = null, transport = null, streamedSeconds = 0) }
+        MicState.update { it.copy(phase = Phase.OFF, clientName = null, clientAddress = null, transport = null, streamedSeconds = 0, video = VideoUi(), audioOn = true) }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -338,9 +417,17 @@ class MicService : Service(), MicServer.Listener {
         shownKey = notificationKey()
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         fun action(a: String, code: Int) = PendingIntent.getService(this, code, Intent(this, MicService::class.java).setAction(a), PendingIntent.FLAG_IMMUTABLE)
+        val v = ui.video
+        val cam = if (v.on) "Câmera ${v.label} ${v.width}×${v.height}" + if (v.live) " ao vivo" else "" else null
+        val mic = when {
+            !ui.audioOn -> null
+            ui.muted -> "microfone silenciado"
+            else -> "microfone 48 kHz"
+        }
         val (title, text) = when {
-            ui.phase == Phase.STREAMING && ui.muted -> "Microfone silenciado" to "Conectado a ${ui.clientName} · ${ui.transport}"
-            ui.phase == Phase.STREAMING -> "Transmitindo para ${ui.clientName}" to "${ui.transport} · 48 kHz"
+            ui.phase == Phase.STREAMING && v.live && !ui.audioOn -> "Câmera ao vivo para ${ui.clientName}" to listOfNotNull(ui.transport, cam).joinToString(" · ")
+            ui.phase == Phase.STREAMING && ui.muted -> "Microfone silenciado" to listOfNotNull("Conectado a ${ui.clientName} · ${ui.transport}", cam).joinToString(" · ")
+            ui.phase == Phase.STREAMING -> "Transmitindo para ${ui.clientName}" to listOfNotNull(ui.transport, cam, mic).joinToString(" · ")
             else -> "Pronto para conectar" to (ui.addresses.firstOrNull()?.let { "IP ${it.address} · PIN ${ui.pin}" } ?: "PIN ${ui.pin}")
         }
         // Na tela de bloqueio aparece só a versão pública, sem PIN nem IP: quem pega o celular
@@ -364,7 +451,7 @@ class MicService : Service(), MicServer.Listener {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .apply {
-                if (ui.phase == Phase.STREAMING) addAction(0, if (ui.muted) "Ativar" else "Silenciar", action(ACTION_MUTE, 1))
+                if (ui.phase == Phase.STREAMING && ui.audioOn) addAction(0, if (ui.muted) "Ativar" else "Silenciar", action(ACTION_MUTE, 1))
             }
             .addAction(0, "Parar", action(ACTION_STOP, 2))
             .build()
@@ -383,6 +470,8 @@ class MicService : Service(), MicServer.Listener {
         const val ACTION_STOP = "br.com.bezratech.mic.STOP"
         const val ACTION_MUTE = "br.com.bezratech.mic.MUTE"
         const val ACTION_SETTINGS = "br.com.bezratech.mic.SETTINGS"
+        const val ACTION_CAMERA_GRANTED = "br.com.bezratech.mic.CAMERA_GRANTED"
+        const val ACTION_SWITCH_CAMERA = "br.com.bezratech.mic.SWITCH_CAMERA"
 
         fun start(ctx: Context) = ContextCompat.startForegroundService(ctx, Intent(ctx, MicService::class.java).setAction(ACTION_START))
         fun send(ctx: Context, action: String) {

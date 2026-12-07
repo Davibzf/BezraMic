@@ -1,5 +1,6 @@
 //! Preferências persistidas em `settings.json` na pasta de configuração do app.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,31 @@ pub struct Settings {
     pub devices: Vec<SavedDevice>,
     pub last_device: Option<String>,
     pub last_transport: Option<String>,
+    /// O que transmitir: audio | camera | both (padrão: só áudio, como antes da câmera).
+    pub media_mode: String,
+    /// Câmera preferida por celular (id do aparelho → id da câmera informado pelo celular).
+    pub camera_by_device: BTreeMap<String, String>,
+    /// 480p | 720p | 1080p
+    pub video_resolution: String,
+    /// 30 | 60
+    pub video_fps: u8,
+    /// Taxa do vídeo em kb/s (0 = automática).
+    pub video_kbps: u16,
+    /// Espelhar a imagem: auto | on | off
+    pub video_mirror: String,
+    pub torch: bool,
+    /// Atrasa a câmera virtual para casar com o microfone.
+    pub av_sync: bool,
+    /// Câmera virtual "Bezra Cam" ligada.
+    pub vcam_enabled: bool,
+    /// O usuário já ligou/desligou a Bezra Cam alguma vez (senão ela liga sozinha ao usar a câmera).
+    pub vcam_touched: bool,
+    /// Tamanho de saída da câmera virtual: 720 | 1080.
+    pub vcam_height: u16,
+    /// Números (fps, latência) sobre a prévia.
+    pub preview_overlay: bool,
+    /// Prévia da câmera visível na janela.
+    pub preview_visible: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +82,19 @@ impl Default for Settings {
             devices: Vec::new(),
             last_device: None,
             last_transport: None,
+            media_mode: "audio".into(),
+            camera_by_device: BTreeMap::new(),
+            video_resolution: "720p".into(),
+            video_fps: 30,
+            video_kbps: 0,
+            video_mirror: "auto".into(),
+            torch: false,
+            av_sync: false,
+            vcam_enabled: false,
+            vcam_touched: false,
+            vcam_height: 720,
+            preview_overlay: true,
+            preview_visible: true,
         }
     }
 }
@@ -149,5 +188,16 @@ mod tests {
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_settings_keep_audio_only() {
+        // arquivo de uma versão sem câmera: tudo de vídeo vem do padrão (só áudio)
+        let s: Settings = serde_json::from_str(r#"{"gain_db": 3.0, "latency": "ultra"}"#).unwrap();
+        assert_eq!(s.media_mode, "audio");
+        assert_eq!(s.video_resolution, "720p");
+        assert_eq!(s.video_fps, 30);
+        assert!(!s.vcam_enabled && !s.torch);
+        assert_eq!(s.gain_db, 3.0);
     }
 }
