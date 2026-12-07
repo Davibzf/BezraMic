@@ -433,6 +433,391 @@ function render() {
   renderHero();
   renderOutput();
   renderControls();
+  renderCamera();
+}
+
+/* ------------------------------------------------------------------ câmera */
+const CAM_STATE = {
+  off: ["", "Desligada"],
+  waiting: ["", "Aguardando o celular"],
+  starting: ["coral", "Iniciando…"],
+  streaming: ["ok", "Ao vivo"],
+  reconnecting: ["warn", "Reconectando o vídeo…"],
+  unsupported: ["warn", "App do celular antigo"],
+  permission: ["warn", "Sem permissão no celular"],
+  unavailable: ["warn", "Câmera ocupada"],
+  usb_tunnel: ["warn", "Vídeo indisponível no cabo"],
+  error: ["err", "Erro na câmera"],
+};
+const CAM_CALLOUT = {
+  unsupported: ["warn", "Atualize o app do celular", null],
+  permission: ["warn", "Permita a câmera no celular", ["Verificar de novo", () => api.invoke("refresh_cameras")]],
+  unavailable: ["warn", "A câmera do celular está ocupada", ["Verificar de novo", () => api.invoke("refresh_cameras")]],
+  usb_tunnel: ["warn", "Vídeo pelo cabo indisponível", null],
+  reconnecting: ["", "Reconectando o vídeo…", null],
+  error: ["err", "A câmera não abriu", ["Tentar de novo", () => api.invoke("refresh_cameras")]],
+};
+const FACING = { front: "Frontal", back: "Traseira", external: "Externa", other: "Câmera" };
+let VM = null; // último bzmic://video
+
+function camLabel(c) {
+  const l = (c.label || "").trim();
+  return l || FACING[c.facing] || "Câmera";
+}
+function setSeg(sel, value, enabled) {
+  $$(sel + " button").forEach((b) => {
+    const on = b.dataset.v === String(value);
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-checked", String(on));
+    b.tabIndex = on ? 0 : -1;
+    if (enabled) b.disabled = !enabled(b.dataset.v);
+  });
+}
+
+function renderCamera() {
+  const v = S.video;
+  if (!v) return;
+  const card = $("#camera-card");
+  card.dataset.mode = v.mode;
+  $("#cam-body").classList.toggle("hidden", v.mode === "audio");
+  setSeg("#media-mode", v.mode);
+
+  const [cls, text] = CAM_STATE[v.state] || ["", v.state];
+  const badge = $("#cam-badge");
+  badge.className = "badge " + cls;
+  const st = v.stream;
+  badge.textContent = v.state === "streaming" && st ? `● ${text} · ${st.width}×${st.height}` : (v.mode === "audio" ? "Só áudio" : text);
+
+  // aviso
+  const call = $("#cam-callout");
+  const info = CAM_CALLOUT[v.state];
+  const show = !!info && v.mode !== "audio" && !!v.message;
+  call.classList.toggle("hidden", !show);
+  if (show) {
+    call.className = "callout " + info[0];
+    $("#cam-callout-title").textContent = info[1];
+    $("#cam-callout-text").textContent = v.message;
+    const act = $("#cam-callout-action");
+    act.classList.toggle("hidden", !info[2]);
+    if (info[2]) { act.textContent = info[2][0]; act.onclick = () => info[2][1]().catch((e) => toast(errText(e), "err")); }
+  }
+
+  // câmeras
+  const sel = $("#cam-select");
+  const cams = v.cameras || [];
+  const key = cams.map((c) => c.id + ":" + c.label).join("|") + "#" + (v.cameraId || "");
+  if (sel.dataset.key !== key) {
+    sel.replaceChildren(...(cams.length ? cams.map((c) => el("option", { value: c.id, text: camLabel(c) })) : [el("option", { value: "", text: S.conn.status === "connected" ? "Carregando as câmeras…" : "Conecte o celular" })]));
+    sel.value = v.cameraId || (cams[0] && cams[0].id) || "";
+    sel.dataset.key = key;
+  }
+  sel.disabled = cams.length === 0;
+  const cam = cams.find((c) => c.id === v.cameraId) || null;
+  setSeg("#cam-res", v.resolution, (r) => !cam || cam.resolutions.includes(r));
+  setSeg("#cam-fps", v.fps, (f) => f !== "60" || !cam || cam.fps60);
+  setSeg("#cam-mirror", v.mirror);
+  const q = $("#cam-quality");
+  if (!$$("option", q).some((o) => o.value === String(v.kbps))) q.append(el("option", { value: String(v.kbps), text: `${(v.kbps / 1000).toLocaleString("pt-BR")} Mb/s` }));
+  if (document.activeElement !== q) q.value = String(v.kbps);
+  $("#torch-row").classList.toggle("hidden", !v.torchAvailable);
+  $("#cam-torch").checked = !!v.torch;
+  $("#cam-avsync").checked = !!v.avSync;
+
+  // prévia
+  const pb = $("#btn-preview");
+  pb.setAttribute("aria-pressed", String(!!v.previewVisible));
+  $("span", pb).textContent = v.previewVisible ? "Ocultar prévia" : "Mostrar prévia";
+  $("use", pb).setAttribute("href", v.previewVisible ? "#i-eye-off" : "#i-eye");
+  $("#btn-overlay").setAttribute("aria-pressed", String(!!v.previewOverlay));
+  renderVcam();
+  Preview.sync();
+  renderPreviewChrome();
+}
+
+function renderVcam() {
+  const vc = S.video.vcam || {};
+  const p = vc.probe || {};
+  const fs = vc.state || {};
+  const status = $("#vcam-status");
+  const tog = $("#vcam-toggle");
+  tog.checked = !!vc.enabled;
+  tog.disabled = !p.supported;
+  let cls = "", text;
+  if (!p.supported) text = "Indisponível neste sistema";
+  else if (!vc.enabled) text = p.ready ? "Desligada · pronta para usar" : "Desligada";
+  else if (fs.running && fs.inUse) { cls = "ok"; text = "● Em uso por um app" + (fs.placeholder ? " · aguardando o celular" : ""); }
+  else if (fs.running) { cls = "ok"; text = fs.placeholder ? "Ligada · mostrando “aguardando o celular”" : "Ligada · enviando a câmera"; }
+  else if (fs.error) { cls = "warn"; text = fs.error; }
+  else { cls = "warn"; text = "Ligando…"; }
+  status.className = "vcam-status " + cls;
+  status.textContent = text;
+
+  const hint = $("#vcam-hint");
+  const cmd = $("#vcam-cmd");
+  const install = $("#vcam-install");
+  install.classList.add("hidden");
+  cmd.classList.add("hidden");
+  if (S.platform === "macos") {
+    hint.replaceChildren("A câmera virtual ainda não existe no macOS. Por enquanto, no OBS adicione ", el("b", { text: "Captura de janela" }), " desta janela e use a ", el("b", { text: "Câmera virtual do OBS" }), ".");
+  } else if (S.platform === "linux") {
+    if (p.ready) hint.replaceChildren("Nos seus apps (Meet, Zoom, OBS, Discord…), escolha ", el("b", { text: "Bezra Cam" }), " como câmera.", p.device ? ` Dispositivo: ${p.device}.` : "");
+    else {
+      hint.textContent = p.message || "Crie a câmera virtual com o v4l2loopback:";
+      if (p.command) { cmd.classList.remove("hidden"); $("#vcam-cmd-text").textContent = p.command; }
+    }
+  } else {
+    hint.replaceChildren(p.ready ? "Nos seus apps (Meet, Zoom, Teams, OBS, Discord…), escolha " : (p.message || "") + " ", ...(p.ready ? [el("b", { text: "Bezra Cam" }), " como câmera."] : []));
+    if (p.supported && !p.ready && !/em breve/i.test(p.message || "")) install.classList.remove("hidden");
+  }
+  $("#vcam-row").classList.toggle("hidden", !p.supported || !(p.ready || vc.enabled || !install.classList.contains("hidden")));
+  const size = $("#vcam-size");
+  if (document.activeElement !== size) size.value = String(vc.height || 720);
+}
+
+function renderPreviewChrome() {
+  const v = S && S.video;
+  if (!v) return;
+  const box = $("#preview");
+  const live = Preview.live && v.state === "streaming";
+  box.dataset.state = !v.previewVisible ? "hidden" : live ? "live" : "off";
+  $("#preview-live").classList.toggle("hidden", !live);
+  $("#preview-ov").classList.toggle("hidden", !(live && v.previewOverlay));
+  $("#preview-msg").textContent =
+    !v.previewVisible ? "Prévia oculta (economiza CPU). A câmera continua indo para a Bezra Cam." :
+    v.state === "waiting" ? "Conecte o celular para ver a câmera." :
+    v.state === "streaming" ? "Recebendo o vídeo…" :
+    v.state === "starting" ? "Abrindo a câmera do celular…" :
+    (CAM_STATE[v.state] || ["", ""])[1];
+  $("#preview-path").textContent = Preview.running ? (Preview.codec === "h264" ? "H.264 · WebCodecs" : Preview.codec === "jpeg" ? "JPEG · reduzida" : "demonstração") : "";
+}
+
+function onVideoMeter(m) {
+  VM = m;
+  if (!S || !S.video) return;
+  const set = (id, value, cls = "") => { const n = $(id); n.textContent = value; n.className = cls; };
+  const lat = m.latencyMs;
+  set("#ov-fps", m.active ? fmt(m.fps) : "—", m.fps >= 24 ? "good" : m.fps >= 15 ? "warn" : "bad");
+  set("#ov-lat", lat != null ? `${fmt(lat)} ms` : "—", lat == null ? "" : lat < 80 ? "good" : lat < 150 ? "warn" : "bad");
+  set("#ov-p95", m.latencyP95Ms != null ? `${fmt(m.latencyP95Ms)} ms` : "—");
+  set("#ov-res", m.width ? `${m.width}×${m.height}` : "—");
+  set("#ov-rate", m.kbps ? `${(m.kbps / 1000).toFixed(1)} Mb/s` : "—");
+  set("#ov-drop", String((m.dropped || 0) + (m.gaps || 0)), (m.dropped || 0) + (m.gaps || 0) > 0 ? "warn" : "");
+  const h = $("#avsync-hint");
+  h.textContent = S.video.avSync && S.video.mode === "both" && m.avDelayMs > 0
+    ? `Bezra Cam atrasada ${fmt(m.avDelayMs)} ms para casar com o microfone.`
+    : S.video.avSync && S.video.mode !== "both" ? "Vale no modo Áudio + Câmera." : "Atrasa a Bezra Cam para a boca casar com a voz do microfone.";
+}
+
+/* Prévia: H.264 decodificado na própria janela (WebCodecs, por hardware) ou, se o webview não
+   tiver H.264, JPEG já reduzido pelo app. Só roda com a prévia visível e a janela à mostra. */
+const Preview = {
+  running: false, live: false, codec: null, ch: null, dec: null, cfg: null, waitKey: true, ts: 0,
+  pending: null, drawQueued: false, lastMsg: 0, errors: 0, forceJpeg: false, starting: false, demoTimer: 0,
+
+  want() {
+    return !!(S && S.video && S.video.mode !== "audio" && S.video.previewVisible && !document.hidden && (S.conn.status === "connected" || !T));
+  },
+  sync() {
+    const w = this.want();
+    if (w && !this.running && !this.starting) this.start();
+    else if (!w && this.running) this.stop();
+  },
+  async pickCodec() {
+    if (this.forceJpeg || typeof VideoDecoder === "undefined") return "jpeg";
+    if (this._h264 === undefined) {
+      try {
+        const r = await VideoDecoder.isConfigSupported({ codec: "avc1.42E01F", optimizeForLatency: true });
+        this._h264 = !!r.supported;
+      } catch (_) { this._h264 = false; }
+    }
+    return this._h264 ? "h264" : "jpeg";
+  },
+  async start() {
+    this.starting = true;
+    try {
+      if (!T) { this.startDemo(); return; }
+      this.codec = await this.pickCodec();
+      const ch = new T.core.Channel();
+      ch.onmessage = (buf) => this.onMessage(buf);
+      this.ch = ch;
+      this.waitKey = true;
+      this.lastMsg = performance.now();
+      await api.invoke("preview_start", { channel: ch, codec: this.codec, maxWidth: 640, maxFps: 20 });
+      this.running = true;
+    } catch (e) {
+      console.warn("prévia:", e);
+    } finally {
+      this.starting = false;
+      renderPreviewChrome();
+    }
+  },
+  stop() {
+    this.running = false;
+    this.live = false;
+    if (this.ch) this.ch.onmessage = () => {};
+    this.ch = null;
+    clearInterval(this.demoTimer);
+    this.closeDecoder();
+    if (this.pending) { this.pending.close && this.pending.close(); this.pending = null; }
+    if (T) api.invoke("preview_stop").catch(() => {});
+    renderPreviewChrome();
+  },
+  restart() { this.stop(); this.sync(); },
+  closeDecoder() {
+    if (this.dec && this.dec.state !== "closed") { try { this.dec.close(); } catch (_) {} }
+    this.dec = null;
+  },
+  onMessage(buf) {
+    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 12) return;
+    this.lastMsg = performance.now();
+    const dv = new DataView(buf);
+    const type = dv.getUint8(0);
+    if (type === 1) this.onConfig(dv, buf);
+    else if (type === 2) this.onH264(dv, buf);
+    else if (type === 3) this.onJpeg(dv, buf);
+  },
+  onConfig(dv, buf) {
+    const desc = new Uint8Array(buf, 12);
+    const hex = (b) => b.toString(16).padStart(2, "0").toUpperCase();
+    const codec = `avc1.${hex(desc[1])}${hex(desc[2])}${hex(desc[3])}`;
+    this.cfg = { mirror: dv.getUint8(1) === 1, rotation: dv.getUint16(2, true) };
+    this.closeDecoder();
+    try {
+      this.dec = new VideoDecoder({
+        output: (f) => this.present(f),
+        error: (e) => this.onDecodeError(e),
+      });
+      this.dec.configure({ codec, description: desc, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+      this.waitKey = true;
+    } catch (e) { this.onDecodeError(e); }
+  },
+  onH264(dv, buf) {
+    const d = this.dec;
+    if (!d || d.state !== "configured") return;
+    const key = (dv.getUint8(1) & 1) === 1;
+    if (this.waitKey && !key) return;
+    if (!key && d.decodeQueueSize > 2) {
+      // janela ocupada: descarta e recomeça no próximo quadro-chave
+      this.waitKey = true;
+      if (T) api.invoke("request_keyframe").catch(() => {});
+      return;
+    }
+    this.waitKey = false;
+    this.ts += 33333;
+    try { d.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: this.ts, data: new Uint8Array(buf, 12) })); }
+    catch (e) { this.onDecodeError(e); }
+  },
+  onDecodeError(e) {
+    console.warn("decodificador:", e);
+    this.closeDecoder();
+    if (++this.errors >= 3) { this.forceJpeg = true; this.errors = 0; }
+    // reabre (H.264 de novo com config + quadro-chave novos, ou JPEG depois de 3 erros)
+    setTimeout(() => this.restart(), 300);
+  },
+  async onJpeg(dv, buf) {
+    const mirror = (dv.getUint8(1) & 1) === 1;
+    try {
+      const bmp = await createImageBitmap(new Blob([new Uint8Array(buf, 12)], { type: "image/jpeg" }));
+      this.cfg = { mirror, rotation: 0 };
+      this.present(bmp);
+    } catch (_) {}
+  },
+  present(img) {
+    if (!this.running) { img.close && img.close(); return; }
+    if (this.pending) this.pending.close && this.pending.close();
+    this.pending = img;
+    if (!this.live) { this.live = true; renderPreviewChrome(); }
+    if (!this.drawQueued) { this.drawQueued = true; requestAnimationFrame(() => this.draw()); }
+  },
+  draw() {
+    this.drawQueued = false;
+    const img = this.pending;
+    if (!img) return;
+    this.pending = null;
+    const cv = $("#preview-canvas");
+    const iw = img.displayWidth || img.width, ih = img.displayHeight || img.height;
+    const rot = (this.cfg && this.cfg.rotation) || 0;
+    const swap = rot === 90 || rot === 270;
+    const w = swap ? ih : iw, h = swap ? iw : ih;
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    const mode = S && S.video ? S.video.mirror : "auto";
+    const mirror = mode === "on" || (mode === "auto" && this.cfg && this.cfg.mirror);
+    const c = cv.getContext("2d");
+    c.setTransform(1, 0, 0, 1, w / 2, h / 2);
+    if (mirror) c.scale(-1, 1);
+    if (rot) c.rotate((rot * Math.PI) / 180);
+    c.drawImage(img, -iw / 2, -ih / 2);
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    img.close && img.close();
+  },
+  /* demonstração (sem Tauri): padrão de teste animado, ou quadros H.264 injetados pelo teste */
+  startDemo() {
+    this.running = true;
+    this.codec = "demo";
+    if (new URLSearchParams(location.search).get("feed")) { this.codec = "h264"; return; }
+    const cv = document.createElement("canvas");
+    cv.width = 1280; cv.height = 720;
+    const c = cv.getContext("2d");
+    let n = 0;
+    this.demoTimer = setInterval(() => {
+      n++;
+      const bars = ["#FAF9F5", "#E3A58F", "#CC785C", "#5DB872", "#8E8B82", "#9C5038", "#3D3D3A"];
+      bars.forEach((b, i) => { c.fillStyle = b; c.fillRect((i * 1280) / 7, 0, 1280 / 7 + 1, 470); });
+      c.fillStyle = "#141413"; c.fillRect(0, 470, 1280, 250);
+      const x = 640 + Math.sin(n / 20) * 480;
+      c.fillStyle = "#CC785C"; c.beginPath(); c.arc(x, 595, 70, 0, Math.PI * 2); c.fill();
+      c.fillStyle = "#FAF9F5"; c.font = "600 54px Sora, sans-serif"; c.textAlign = "left";
+      c.fillText("Bezra Cam · demonstração", 48, 560);
+      c.font = "40px 'JetBrains Mono', monospace";
+      c.fillText(new Date().toLocaleTimeString("pt-BR") + "." + String(n % 30).padStart(2, "0"), 48, 640);
+      createImageBitmap(cv).then((b) => { this.cfg = { mirror: false, rotation: 0 }; this.present(b); });
+    }, 1000 / 30);
+  },
+};
+document.addEventListener("visibilitychange", () => Preview.sync());
+// a prévia parou de chegar (ex.: a janela foi para a bandeja e o app desligou a prévia): religa
+setInterval(() => {
+  if (Preview.running && T && S && S.video && S.video.state === "streaming" && performance.now() - Preview.lastMsg > 3000) Preview.restart();
+}, 1500);
+
+function setupCamera() {
+  const call = (cmd, args) => api.invoke(cmd, args).catch((e) => toast(errText(e), "err"));
+  $$("#media-mode button").forEach((b) => b.addEventListener("click", () => call("set_media_mode", { mode: b.dataset.v })));
+  $("#cam-select").addEventListener("change", (e) => e.target.value && call("set_camera", { id: e.target.value }));
+  const fmtArgs = (o) => Object.assign({ resolution: S.video.resolution, fps: S.video.fps, kbps: S.video.kbps }, o);
+  $$("#cam-res button").forEach((b) => b.addEventListener("click", () => call("set_video_format", fmtArgs({ resolution: b.dataset.v }))));
+  $$("#cam-fps button").forEach((b) => b.addEventListener("click", () => call("set_video_format", fmtArgs({ fps: +b.dataset.v }))));
+  $("#cam-quality").addEventListener("change", (e) => call("set_video_format", fmtArgs({ kbps: +e.target.value })));
+  $$("#cam-mirror button").forEach((b) => b.addEventListener("click", () => call("set_mirror", { mode: b.dataset.v })));
+  $("#cam-torch").addEventListener("change", (e) => call("set_torch", { on: e.target.checked }));
+  $("#cam-avsync").addEventListener("change", (e) => call("set_av_sync", { on: e.target.checked }));
+  $("#btn-preview").addEventListener("click", () => call("set_pref", { key: "previewVisible", value: !S.video.previewVisible }));
+  $("#btn-overlay").addEventListener("click", () => call("set_pref", { key: "previewOverlay", value: !S.video.previewOverlay }));
+  $("#vcam-toggle").addEventListener("change", (e) => call("set_vcam", { enabled: e.target.checked, height: null }));
+  $("#vcam-size").addEventListener("change", (e) => call("set_vcam", { enabled: !!S.video.vcam.enabled, height: +e.target.value }));
+  $("#vcam-install").addEventListener("click", async () => {
+    try { toast(await api.invoke("install_vcam"), "ok"); } catch (e) { toast(errText(e), "err"); }
+  });
+  $("#vcam-copy").addEventListener("click", async () => {
+    const t = $("#vcam-cmd-text").textContent;
+    try { await navigator.clipboard.writeText(t); toast("Comando copiado. Cole no terminal.", "ok"); }
+    catch (_) {
+      const r = document.createRange(); r.selectNodeContents($("#vcam-cmd-text"));
+      const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+      toast("Comando selecionado: use Ctrl+C.");
+    }
+  });
+  // grupos de opções: setas movem a escolha (como botões de rádio)
+  $$(".camera-card [role=radiogroup]").forEach((g) => g.addEventListener("keydown", (e) => {
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+    const bs = $$("button:not([disabled])", g);
+    const i = bs.indexOf(document.activeElement);
+    if (i < 0) return;
+    e.preventDefault();
+    const n = bs[(i + (e.key === "ArrowLeft" || e.key === "ArrowUp" ? bs.length - 1 : 1)) % bs.length];
+    n.focus(); n.click();
+  }));
+  if (!T) window.__bzmicPreview = { feed: (buf) => Preview.onMessage(buf), stats: () => ({ live: Preview.live, codec: Preview.codec, w: $("#preview-canvas").width, h: $("#preview-canvas").height }) };
 }
 
 /* ------------------------------------------------------------------ medidores */
@@ -591,6 +976,7 @@ function setupUi() {
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") $$(".modal").forEach((m) => m.classList.add("hidden")); });
   document.addEventListener("contextmenu", (e) => { if (!e.target.closest("input")) e.preventDefault(); });
   setupPinBoxes();
+  setupCamera();
 }
 
 /* ------------------------------------------------------------------ início */
@@ -607,6 +993,7 @@ async function boot() {
     render();
   });
   await api.listen("bzmic://meter", onMeter);
+  await api.listen("bzmic://video", onVideoMeter);
   S = await api.invoke("get_state");
   lastStatus = S.conn.status;
   render();
@@ -616,9 +1003,42 @@ boot();
 
 /* ------------------------------------------------------------------ modo demonstração
    Abrir ui/index.html direto no navegador (sem Tauri) mostra a interface com dados
-   fictícios — útil para revisar o visual. ?demo=idle | nocable | light */
+   fictícios — útil para revisar o visual. ?demo=idle | nocable | light
+   Câmera: ?video=on | starting | old | perm | busy | usb | err | reconnecting (padrão: só áudio),
+   ?platform=windows | linux | macos, ?vcam=on, ?feed=1 (prévia espera quadros H.264 injetados). */
 function createDemoBackend() {
-  const q = new URLSearchParams(location.search).get("demo") || "connected";
+  const params = new URLSearchParams(location.search);
+  const q = params.get("demo") || "connected";
+  const vq = params.get("video");
+  const platform = params.get("platform") || "windows";
+  const vstate = { on: "streaming", starting: "starting", old: "unsupported", perm: "permission", busy: "unavailable", usb: "usb_tunnel", err: "error", reconnecting: "reconnecting" }[vq] || "off";
+  const vmsg = {
+    unsupported: "O app do celular é de uma versão sem câmera. Atualize o Bezra Mic no celular para usar a câmera.",
+    permission: "Falta a permissão de câmera no celular. Abra o Bezra Mic no celular e toque em Permitir.",
+    unavailable: "A câmera do celular está ocupada (outro app usando ou celular bloqueado).",
+    usb_tunnel: "Não consegui abrir o túnel do vídeo pelo cabo. Reconecte o USB ou use o Wi-Fi.",
+    error: "A câmera traseira está em uso por outro app.",
+    reconnecting: "Canal de vídeo caiu; reconectando…",
+  }[vstate] || null;
+  const linux = platform === "linux";
+  const video = {
+    mode: vq ? "both" : "audio", state: vq ? vstate : "off", message: vmsg, capVideo: vstate !== "unsupported",
+    cameras: vstate === "unsupported" ? [] : [
+      { id: "0", label: "Traseira · principal", facing: "back", torch: true, resolutions: ["480p", "720p", "1080p"], fps60: true },
+      { id: "2", label: "Traseira · grande-angular", facing: "back", torch: true, resolutions: ["480p", "720p", "1080p"], fps60: false },
+      { id: "1", label: "Frontal", facing: "front", torch: false, resolutions: ["480p", "720p"], fps60: false },
+    ],
+    cameraId: "0", resolution: "720p", fps: 30, kbps: 0, mirror: "auto", torch: false, torchAvailable: true, avSync: true,
+    stream: vstate === "streaming" ? { width: 1280, height: 720, codedWidth: 1280, codedHeight: 720, rotation: 0, mirror: false, fps: 30 } : null,
+    previewOverlay: true, previewVisible: true,
+    vcam: {
+      enabled: params.get("vcam") === "on", height: 720,
+      probe: platform === "macos" ? { supported: false, ready: false, message: "" }
+        : linux ? { supported: true, ready: params.get("vcam") === "on", device: "Bezra Cam (/dev/video10)", message: "Instale o v4l2loopback (pacote v4l2loopback-dkms) e crie a câmera com o comando abaixo.", command: 'sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="Bezra Cam" exclusive_caps=1' }
+        : { supported: true, ready: false, message: "A câmera virtual Bezra Cam para Windows chega em breve. Enquanto isso, use a prévia com a captura de janela do OBS." },
+      state: params.get("vcam") === "on" ? { running: true, inUse: true, placeholder: vstate !== "streaming", width: 1280, height: 720 } : { running: false },
+    },
+  };
   const handlers = {};
   const st = {
     conn: q === "idle" || q === "nocable"
@@ -638,7 +1058,7 @@ function createDemoBackend() {
     ].slice(0, q === "nocable" ? 0 : 2),
     saved: q === "nocable" ? [] : [{ id: "a1", name: "Galaxy S24 do Davi", lastAddress: "192.168.0.14", usb: true }],
     usb: { adbFound: true, devices: [{ serial: "R5CT80ABCD", state: "device", model: "SM S921B", saved: true }] },
-    platform: "windows", version: "1.0.0", pcName: "DAVI-PC", linuxVirtualMic: false,
+    platform, version: "1.0.0", pcName: "DAVI-PC", linuxVirtualMic: false, video,
     update: new URLSearchParams(location.search).get("update")
       ? { state: new URLSearchParams(location.search).get("update"), version: "1.0.4", notes: "", progress: 0.62, message: "sem internet", inApp: true }
       : null,
@@ -650,6 +1070,10 @@ function createDemoBackend() {
     const on = st.conn.status === "connected" && !st.muted;
     const env = on ? Math.max(0, Math.sin(t * 1.7) * 0.5 + Math.sin(t * 5.3) * 0.35 + Math.random() * 0.3) : 0;
     const db = env > 0.02 ? -50 + env * 46 : -120;
+    if (Math.round(t / 0.05) % 5 === 0 && st.video.mode !== "audio") {
+      const live = st.video.state === "streaming";
+      emit("bzmic://video", { active: live, fps: live ? 29.8 + Math.random() * 0.4 : 0, fpsIn: 30, kbps: live ? 2380 + Math.random() * 90 : 0, latencyMs: live ? 41 + Math.random() * 6 : null, latencyP95Ms: live ? 58 : null, decodeMs: 3.1, width: live ? 1280 : 0, height: live ? 720 : 0, dropped: 0, gaps: 0, reconnects: 0, avDelayMs: st.video.avSync ? 22 : 0 });
+    }
     emit("bzmic://meter", { peakDb: db + 6, rmsDb: db, active: st.conn.status === "connected", rttMs: 3.4 + Math.random(), jitterMs: 1.2 + Math.random() * 0.4, bufferMs: 31 + Math.random() * 3, targetMs: 32, latencyMs: 58 + Math.random() * 3, received: 1, concealed: 0, late: 0, underruns: 0, lossPct: 0, kbps: 1534 + Math.random() * 8, driftPpm: 120 });
   }, 50);
   return {
@@ -660,7 +1084,39 @@ function createDemoBackend() {
         case "set_gain": st.gainDb = a.db; break;
         case "set_latency": st.latency = a.profile; break;
         case "set_noise": st.noise = a.mode; break;
-        case "set_pref": st[a.key] = a.value; break;
+        case "set_pref":
+          if (a.key === "previewVisible" || a.key === "previewOverlay") st.video[a.key] = a.value;
+          else st[a.key] = a.value;
+          break;
+        case "set_media_mode":
+          if (a.mode !== "audio" && !st.video.capVideo) { st.video.mode = a.mode; setTimeout(() => emit("bzmic://state", JSON.parse(JSON.stringify(st))), 10); throw "Atualize o app do celular para usar a câmera."; }
+          st.video.mode = a.mode;
+          if (a.mode === "audio") st.video.state = "off";
+          else if (st.video.state === "off") {
+            st.video.state = "starting";
+            setTimeout(() => { st.video.state = "streaming"; st.video.stream = { width: 1280, height: 720, rotation: 0, mirror: false, fps: 30 }; emit("bzmic://state", JSON.parse(JSON.stringify(st))); }, 900);
+          }
+          break;
+        case "set_camera": {
+          st.video.cameraId = a.id;
+          const c = st.video.cameras.find((x) => x.id === a.id);
+          st.video.torchAvailable = !!(c && c.torch);
+          if (c && !c.resolutions.includes(st.video.resolution)) st.video.resolution = c.resolutions[c.resolutions.length - 1];
+          if (c && !c.fps60) st.video.fps = 30;
+          break;
+        }
+        case "set_video_format": Object.assign(st.video, { resolution: a.resolution, fps: a.fps, kbps: a.kbps }); break;
+        case "set_mirror": st.video.mirror = a.mode; break;
+        case "set_torch": st.video.torch = a.on; break;
+        case "set_av_sync": st.video.avSync = a.on; break;
+        case "set_vcam":
+          st.video.vcam.enabled = a.enabled;
+          if (a.height) st.video.vcam.height = a.height;
+          st.video.vcam.state = a.enabled && st.video.vcam.probe.ready ? { running: true, inUse: false, placeholder: st.video.state !== "streaming" }
+            : a.enabled ? { running: false, error: platform === "linux" ? "Nenhum dispositivo v4l2loopback encontrado." : "A câmera virtual Bezra Cam para Windows chega em breve." } : { running: false };
+          break;
+        case "install_vcam": throw "A câmera virtual Bezra Cam para Windows chega em breve.";
+        case "refresh_cameras": case "request_keyframe": case "preview_start": case "preview_stop": return null;
         case "disconnect": st.conn = { status: "idle", attempt: 0 }; break;
         case "set_output": st.outputDevice = a.name; break;
         case "install_virtual_mic":

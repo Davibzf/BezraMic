@@ -138,9 +138,125 @@
         </dl>
       </div>
 
+      <div class="card camera-card" id="camera-card" data-mode="audio">
+        <div class="card-head">
+          <span class="eyebrow index">03 · Câmera</span>
+          <span class="badge" id="cam-badge" role="status">Desligada</span>
+        </div>
+        <div class="segmented small" id="media-mode" role="radiogroup" aria-label="O que transmitir">
+          <button data-v="audio" role="radio"><svg><use href="#i-mic"/></svg>Áudio</button>
+          <button data-v="camera" role="radio"><svg><use href="#i-camera"/></svg>Câmera</button>
+          <button data-v="both" role="radio"><svg><use href="#i-camera"/></svg>Áudio + Câmera</button>
+        </div>
+        <p class="hint" id="cam-intro">Use também a câmera do celular como <b>webcam do PC</b>: frontal ou traseira, até 1080p, com prévia ao vivo e a câmera virtual <b>Bezra Cam</b>.</p>
+
+        <div class="cam-body hidden" id="cam-body">
+          <div class="callout hidden" id="cam-callout" role="alert">
+            <div>
+              <strong id="cam-callout-title"></strong>
+              <p id="cam-callout-text"></p>
+            </div>
+            <button class="btn primary sm hidden" id="cam-callout-action"></button>
+          </div>
+
+          <div class="cam-grid">
+            <div class="preview-col">
+              <div class="preview" id="preview" data-state="off">
+                <canvas id="preview-canvas" role="img" aria-label="Prévia da câmera do celular"></canvas>
+                <div class="preview-msg" id="preview-msg">A imagem da câmera aparece aqui.</div>
+                <span class="preview-live hidden" id="preview-live"><i></i>Ao vivo</span>
+                <dl class="preview-ov mono hidden" id="preview-ov" aria-label="Números do vídeo">
+                  <div><dt>fps</dt><dd id="ov-fps">—</dd></div>
+                  <div><dt>Atraso</dt><dd id="ov-lat">—</dd></div>
+                  <div class="wide"><dt>p95</dt><dd id="ov-p95">—</dd></div>
+                  <div><dt>Imagem</dt><dd id="ov-res">—</dd></div>
+                  <div class="wide"><dt>Taxa</dt><dd id="ov-rate">—</dd></div>
+                  <div class="wide"><dt>Perdas</dt><dd id="ov-drop">—</dd></div>
+                </dl>
+              </div>
+              <div class="preview-actions">
+                <button class="btn ghost sm" id="btn-preview" aria-pressed="true"><svg><use href="#i-eye"/></svg><span>Ocultar prévia</span></button>
+                <button class="btn ghost sm" id="btn-overlay" aria-pressed="true" title="Mostrar fps, latência e resolução sobre a prévia">Números</button>
+                <span class="preview-path mono" id="preview-path"></span>
+              </div>
+            </div>
+
+            <div class="cam-controls">
+              <label class="field">
+                <span>Câmera do celular</span>
+                <div class="select"><select id="cam-select" aria-label="Câmera do celular"></select></div>
+              </label>
+              <div class="ctrl-row">
+                <div class="ctrl-head"><span class="eyebrow">Resolução</span></div>
+                <div class="segmented small" id="cam-res" role="radiogroup" aria-label="Resolução">
+                  <button data-v="480p" role="radio">480p</button>
+                  <button data-v="720p" role="radio">720p</button>
+                  <button data-v="1080p" role="radio">1080p</button>
+                </div>
+              </div>
+              <div class="ctrl-pair">
+                <div class="ctrl-row">
+                  <div class="ctrl-head"><span class="eyebrow">Quadros</span></div>
+                  <div class="segmented small" id="cam-fps" role="radiogroup" aria-label="Quadros por segundo">
+                    <button data-v="30" role="radio">30</button>
+                    <button data-v="60" role="radio">60</button>
+                  </div>
+                </div>
+                <div class="ctrl-row">
+                  <div class="ctrl-head"><span class="eyebrow">Espelhar</span></div>
+                  <div class="segmented small" id="cam-mirror" role="radiogroup" aria-label="Espelhar a imagem">
+                    <button data-v="auto" role="radio" title="Espelha só a câmera frontal, como no celular">Auto</button>
+                    <button data-v="on" role="radio">Sim</button>
+                    <button data-v="off" role="radio">Não</button>
+                  </div>
+                </div>
+              </div>
+              <label class="field">
+                <span>Qualidade</span>
+                <div class="select small"><select id="cam-quality" aria-label="Qualidade do vídeo">
+                  <option value="0">Automática (recomendada)</option>
+                  <option value="1500">Econômica · 1,5 Mb/s</option>
+                  <option value="3000">Boa · 3 Mb/s</option>
+                  <option value="6000">Alta · 6 Mb/s</option>
+                  <option value="10000">Máxima · 10 Mb/s</option>
+                </select></div>
+              </label>
+              <label class="pref compact hidden" id="torch-row"><div><strong>Lanterna</strong><span>Acende o flash da câmera traseira.</span></div><span class="switch"><input type="checkbox" id="cam-torch" /><i></i></span></label>
+              <label class="pref compact"><div><strong>Sincronizar vídeo com áudio</strong><span id="avsync-hint">Atrasa a Bezra Cam para a boca casar com a voz do microfone.</span></div><span class="switch"><input type="checkbox" id="cam-avsync" /><i></i></span></label>
+            </div>
+          </div>
+
+          <div class="vcam" id="vcam">
+            <div class="vcam-head">
+              <div class="device-ico"><svg><use href="#i-camera"/></svg></div>
+              <div class="vcam-main">
+                <strong>Bezra Cam <span class="eyebrow">câmera virtual</span></strong>
+                <span class="vcam-status" id="vcam-status">Desligada</span>
+              </div>
+              <label class="switch" title="Ativar a câmera virtual"><input type="checkbox" id="vcam-toggle" aria-label="Ativar a câmera virtual Bezra Cam" /><i></i></label>
+            </div>
+            <p class="hint" id="vcam-hint"></p>
+            <div class="vcam-cmd hidden" id="vcam-cmd">
+              <code class="mono" id="vcam-cmd-text"></code>
+              <button class="btn ghost sm" id="vcam-copy"><svg><use href="#i-copy"/></svg>Copiar</button>
+            </div>
+            <div class="vcam-row" id="vcam-row">
+              <label class="field">
+                <span>Tamanho de saída</span>
+                <div class="select small"><select id="vcam-size" aria-label="Tamanho de saída da câmera virtual">
+                  <option value="720">1280 × 720 (HD)</option>
+                  <option value="1080">1920 × 1080 (Full HD)</option>
+                </select></div>
+              </label>
+              <button class="btn primary sm hidden" id="vcam-install">Instalar Bezra Cam</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="card output-card">
         <div class="card-head">
-          <span class="eyebrow index">03 · Microfone virtual</span>
+          <span class="eyebrow index">04 · Microfone virtual</span>
           <span class="badge" id="out-badge">—</span>
         </div>
         <div class="callout hidden" id="cable-callout">
@@ -258,6 +374,10 @@
       <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.6 4.5L20 16M20 20v-4h-4"/></symbol>
       <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
       <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+      <symbol id="i-camera" viewBox="0 0 24 24"><rect x="2.5" y="6.5" width="13" height="11" rx="2.2"/><path d="M15.5 10.5l5-3v9l-5-3"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+      <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.6 6A10.6 10.6 0 0 1 12 5.5c6.4 0 10 6.5 10 6.5a17 17 0 0 1-2.6 3.4M6.6 6.9C3.7 8.6 2 12 2 12s3.6 6.5 10 6.5a9.6 9.6 0 0 0 4.6-1.2M9.9 9.9a2.8 2.8 0 0 0 4 4M3 3l18 18"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/></symbol>
       <symbol id="i-battery" viewBox="0 0 24 24"><rect x="2.5" y="7" width="17" height="10" rx="2"/><path d="M22 10.5v3"/></symbol>
     </defs>
   </svg>

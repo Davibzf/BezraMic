@@ -250,7 +250,7 @@ pub fn run_video_probe(a: &ProbeArgs, log: &mut dyn FnMut(&str)) -> ProbeReport 
             }
             _ => false,
         },
-        3,
+        10,
     );
     let Some(caps) = caps else { return finish(fail(rep, "o celular não respondeu ao MEDIA_QUERY"), s) };
     log(&format!("câmeras (permissão {}, disponível {}):", caps.permission, caps.available));
@@ -282,7 +282,7 @@ pub fn run_video_probe(a: &ProbeArgs, log: &mut dyn FnMut(&str)) -> ProbeReport 
             }
             _ => false,
         },
-        8,
+        25,
     );
     let Some(status) = status else { return finish(fail(rep, "sem VIDEO_STATUS"), s) };
     log(&format!("câmera: {:?} {}x{} @ {} fps {}", status.state, status.width, status.height, status.fps, status.message));
@@ -294,7 +294,7 @@ pub fn run_video_probe(a: &ProbeArgs, log: &mut dyn FnMut(&str)) -> ProbeReport 
     // espera o primeiro quadro (decodificado ou recebido) e mede a partir dele
     let hub = s.video();
     let count = |st: &VideoStatsSnapshot| if a.decode { st.frames_delivered } else { st.frames_received };
-    let dl = Instant::now() + Duration::from_secs(8);
+    let dl = Instant::now() + Duration::from_secs(15);
     while count(&hub.stats.snapshot()) == 0 && Instant::now() < dl {
         thread::sleep(Duration::from_millis(5));
     }

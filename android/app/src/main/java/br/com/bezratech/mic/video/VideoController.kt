@@ -41,6 +41,8 @@ class VideoController(ctx: Context, private val onUi: (VideoUi) -> Unit) : Video
 
     init {
         CameraPreview.observe { st -> engine.setPreview(st) }
+        // aquece a lista de câmeras fora da thread principal: o MEDIA_QUERY do PC responde na hora
+        engine.post { runCatching { catalog.cameras() } }
     }
 
     val videoActive get() = request != null

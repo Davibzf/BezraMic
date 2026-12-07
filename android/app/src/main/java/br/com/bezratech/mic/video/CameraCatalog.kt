@@ -61,8 +61,9 @@ class CameraCatalog(private val ctx: Context) {
 
     fun find(id: String): Camera? = cameras().firstOrNull { it.id == id } ?: cameras(refresh = true).firstOrNull { it.id == id }
 
+    /** Usa a lista já pronta (aquecida ao ligar o serviço): a enumeração do Camera2 pode levar segundos. */
     fun caps(): Protocol.MediaCaps {
-        val cams = cameras(refresh = true)
+        val cams = cameras().ifEmpty { cameras(refresh = true) }
         return Protocol.MediaCaps(hasPermission(), cams.isNotEmpty(), cams.map { it.cap() })
     }
 
