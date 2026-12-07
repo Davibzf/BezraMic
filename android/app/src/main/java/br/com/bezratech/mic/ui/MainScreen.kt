@@ -19,7 +19,22 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import android.graphics.Matrix
+import android.graphics.RectF
+import android.graphics.SurfaceTexture
+import android.view.Surface
+import android.view.TextureView
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import br.com.bezratech.mic.state.VideoUi
+import br.com.bezratech.mic.video.CameraPreview
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -89,10 +104,22 @@ data class Actions(
     val startUpdate: () -> Unit = {},
     val allowUpdates: () -> Unit = {},
     val openDownloadPage: () -> Unit = {},
+    /** Pede a permissão de câmera (ou abre os ajustes do app, se o Android não perguntar mais). */
+    val allowCamera: () -> Unit = {},
+    /** Atalho "trocar câmera": o celular troca e avisa o PC. */
+    val switchCamera: () -> Unit = {},
 )
 
 @Composable
-fun MainScreen(ui: UiState, level: Float, settings: MicSettings, actions: Actions, update: Updater.State = Updater.State()) {
+fun MainScreen(
+    ui: UiState,
+    level: Float,
+    settings: MicSettings,
+    actions: Actions,
+    update: Updater.State = Updater.State(),
+    /** Prévia ao vivo da câmera (desligada nas capturas de tela da JVM). */
+    livePreview: Boolean = true,
+) {
     Column(
         Modifier
             .fillMaxSize()
@@ -111,6 +138,7 @@ fun MainScreen(ui: UiState, level: Float, settings: MicSettings, actions: Action
         AnimatedVisibility(ui.error != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
             ErrorBanner(ui.error ?: "", ui.lockedSeconds)
         }
+        if (ui.hasCamera || ui.video.state != 0) MediaCard(ui, actions, livePreview)
         ConnectCard(ui, actions)
         UsbCard()
         AudioCard(settings, actions)
@@ -164,12 +192,16 @@ private fun Hero(ui: UiState, level: Float, actions: Actions) {
     ) {
         StatusPill(ui)
         Spacer(Modifier.height(18.dp))
-        MicButton(ui, level, onClick = if (streaming) actions.toggleMute else actions.toggleActive)
+        MicButton(ui, level, onClick = if (streaming) { if (ui.audioOn) actions.toggleMute else ({}) } else actions.toggleActive)
         Spacer(Modifier.height(18.dp))
         val (title, sub) = when (ui.phase) {
             Phase.OFF -> "Toque para ativar" to "O celular vira o microfone do seu computador."
             Phase.LISTENING -> "Aguardando o computador" to "Abra o Bezra Mic no PC e clique em Conectar."
-            Phase.STREAMING -> (ui.clientName ?: "Computador") to listOfNotNull(ui.transport, ui.clientAddress, "48 kHz").joinToString("  •  ")
+            Phase.STREAMING -> (ui.clientName ?: "Computador") to listOfNotNull(
+                ui.transport, ui.clientAddress,
+                if (ui.audioOn) "48 kHz" else null,
+                if (ui.video.on && ui.video.height > 0) "${ui.video.height}p" else null,
+            ).joinToString("  •  ")
         }
         Text(title, style = BzType.display.copy(fontSize = 24.sp, lineHeight = 29.sp), color = Bz.Cream50, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.height(4.dp))
@@ -182,7 +214,7 @@ private fun Hero(ui: UiState, level: Float, actions: Actions) {
         if (ui.phase != Phase.OFF) {
             Spacer(Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (streaming) {
+                if (streaming && ui.audioOn) {
                     PillButton(if (ui.muted) "Ativar microfone" else "Silenciar", primary = !ui.muted, icon = if (ui.muted) BzIcons.Mic else BzIcons.MicOff, onClick = actions.toggleMute)
                 }
                 PillButton(if (streaming) "Parar" else "Desligar", primary = false, icon = BzIcons.Power, onClick = actions.toggleActive)
@@ -194,7 +226,8 @@ private fun Hero(ui: UiState, level: Float, actions: Actions) {
 @Composable
 private fun StatusPill(ui: UiState) {
     val (label, fg, bg) = when {
-        ui.phase == Phase.STREAMING && ui.muted -> Triple("Silenciado", Bz.Warning, Bz.Warning.copy(alpha = .12f))
+        ui.phase == Phase.STREAMING && !ui.audioOn && ui.video.live -> Triple("Câmera ao vivo", Color(0xFF9BDDAA), Bz.Success.copy(alpha = .12f))
+        ui.phase == Phase.STREAMING && ui.muted && ui.audioOn -> Triple("Silenciado", Bz.Warning, Bz.Warning.copy(alpha = .12f))
         ui.phase == Phase.STREAMING -> Triple("Ao vivo", Color(0xFF9BDDAA), Bz.Success.copy(alpha = .12f))
         ui.phase == Phase.LISTENING -> Triple("Pronto para conectar", Bz.Coral300, Bz.Coral500.copy(alpha = .14f))
         else -> Triple("Desligado", Bz.Stone300, Bz.Charcoal750)
@@ -214,11 +247,13 @@ private fun StatusPill(ui: UiState) {
 @Composable
 private fun MicButton(ui: UiState, level: Float, onClick: () -> Unit) {
     val streaming = ui.phase == Phase.STREAMING
-    val lvl by animateFloatAsState(if (streaming && !ui.muted) level.coerceIn(0f, 1f) else 0f, tween(90), label = "lvl")
+    val cameraOnly = streaming && !ui.audioOn
+    val lvl by animateFloatAsState(if (streaming && !ui.muted && ui.audioOn) level.coerceIn(0f, 1f) else 0f, tween(90), label = "lvl")
     val breathe = rememberInfiniteTransition(label = "breathe")
     val b by breathe.animateFloat(0f, 1f, infiniteRepeatable(tween(2400, easing = LinearEasing)), label = "b")
     val fill by animateColorAsState(
         when {
+            cameraOnly -> Bz.Coral600
             streaming && ui.muted -> Bz.Charcoal700
             streaming -> Bz.Coral600
             else -> Bz.Charcoal750
@@ -260,10 +295,12 @@ private fun MicButton(ui: UiState, level: Float, onClick: () -> Unit) {
         ) {
             val icon = when {
                 ui.phase == Phase.OFF -> BzIcons.Power
+                cameraOnly -> BzIcons.Camera
                 streaming && ui.muted -> BzIcons.MicOff
                 else -> BzIcons.Mic
             }
             val tint = when {
+                cameraOnly -> Color.White
                 streaming && ui.muted -> Bz.Warning
                 streaming -> Color.White
                 ui.phase == Phase.LISTENING -> Bz.Coral400
@@ -361,6 +398,158 @@ private fun ErrorBanner(msg: String, locked: Int) {
         Spacer(Modifier.width(12.dp))
         Text(if (locked > 0) "$msg (${locked}s)" else msg, style = BzType.bodySm, color = Bz.Cream50)
     }
+}
+
+// ----------------------------------------------------------------- transmissão (microfone / câmera)
+
+@Composable
+private fun MediaCard(ui: UiState, actions: Actions, livePreview: Boolean) {
+    val streaming = ui.phase == Phase.STREAMING
+    val v = ui.video
+    BzCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Eyebrow("Transmissão")
+            Spacer(Modifier.weight(1f))
+            Icon(BzIcons.Camera, null, tint = Bz.Stone400, modifier = Modifier.size(18.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MediaChip("Microfone", BzIcons.Mic, on = streaming && ui.audioOn, warn = ui.muted)
+            MediaChip("Câmera", BzIcons.Camera, on = streaming && v.on, warn = v.error)
+        }
+        val mode = when {
+            !streaming -> "O computador escolhe o que usar: microfone, câmera ou os dois."
+            ui.audioOn && v.on -> "Enviando microfone e câmera."
+            v.on -> "Enviando só a câmera (microfone liberado)."
+            ui.audioOn -> "Enviando só o microfone."
+            else -> "Conectado, sem enviar áudio nem vídeo."
+        }
+        Text(mode, style = BzType.bodySm, color = Bz.Stone300)
+
+        if (v.on) {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).background(Bz.Charcoal900).padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(if (v.live) Color(0xFF9BDDAA) else Bz.Coral300))
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(v.label.ifEmpty { "Câmera" }, style = BzType.label, color = Bz.Cream50, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(if (v.live) "Ao vivo" else "Iniciando…", style = BzType.bodySm.copy(fontSize = 12.sp), color = Bz.Stone400)
+                }
+                if (v.width > 0) Text("${v.width}×${v.height} · ${v.fps} fps", style = BzType.mono.copy(fontSize = 13.sp), color = Bz.Cream50)
+            }
+            if (livePreview && v.width > 0) CameraPreviewBox(v)
+            if (v.canSwitch) PillButton("Trocar câmera", primary = false, icon = BzIcons.SwitchCamera, onClick = actions.switchCamera)
+        }
+        if (v.error && v.message.isNotEmpty()) {
+            Text(v.message, style = BzType.bodySm, color = Bz.Warning)
+        }
+        if (ui.hasCamera && !ui.cameraGranted) {
+            Text(
+                "Para usar o celular como webcam, permita o acesso à câmera. Sem isso, o app continua funcionando só como microfone.",
+                style = BzType.bodySm.copy(fontSize = 12.sp, lineHeight = 17.sp), color = Bz.Stone400,
+            )
+            PillButton("Permitir câmera", primary = true, icon = BzIcons.Camera, onClick = actions.allowCamera)
+        }
+    }
+}
+
+@Composable
+private fun MediaChip(text: String, icon: ImageVector, on: Boolean, warn: Boolean) {
+    val fg = when {
+        on && warn -> Bz.Warning
+        on -> Color(0xFF9BDDAA)
+        else -> Bz.Stone400
+    }
+    Row(
+        Modifier
+            .clip(CircleShape)
+            .background(if (on) fg.copy(alpha = .12f) else Color.Transparent)
+            .border(1.dp, if (on) fg.copy(alpha = .35f) else Bz.Border, CircleShape)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = fg, modifier = Modifier.size(15.dp))
+        Spacer(Modifier.width(7.dp))
+        Text(text, style = BzType.label.copy(fontSize = 12.sp), color = fg)
+    }
+}
+
+/**
+ * Prévia ao vivo: uma segunda saída da mesma sessão da câmera (não passa pelo codificador nem
+ * atrasa o PC). Só existe enquanto o app está visível.
+ */
+@Composable
+private fun CameraPreviewBox(v: VideoUi) {
+    val view = LocalView.current
+    LocalConfiguration.current // recompõe ao girar a tela
+    val displayDeg = (view.display?.rotation ?: Surface.ROTATION_0) * 90
+    val swap = ((v.sensorOrientation + displayDeg) / 90) % 2 == 1
+    val aspect = if (swap) v.height.toFloat() / v.width else v.width.toFloat() / v.height
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val obs = LifecycleEventObserver { _, e ->
+            when (e) {
+                Lifecycle.Event.ON_START -> CameraPreview.setVisible(true)
+                Lifecycle.Event.ON_STOP -> CameraPreview.setVisible(false)
+                else -> {}
+            }
+        }
+        lifecycle.addObserver(obs)
+        onDispose {
+            lifecycle.removeObserver(obs)
+            CameraPreview.setVisible(false)
+        }
+    }
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Box(
+        Modifier
+            .fillMaxWidth(if (aspect < 1f) 0.62f else 1f)
+            .aspectRatio(aspect.coerceIn(0.3f, 3f))
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.Black),
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                TextureView(ctx).apply {
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                            applyPreviewTransform(this@apply, v.width, v.height, displayDeg)
+                            CameraPreview.attach(st)
+                        }
+                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) =
+                            applyPreviewTransform(this@apply, v.width, v.height, displayDeg)
+                        // false: quem libera é a ponte, depois que a câmera parar de desenhar nela
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { CameraPreview.detach(st); return false }
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                    }
+                }
+            },
+            update = { tv -> applyPreviewTransform(tv, v.width, v.height, displayDeg) },
+            modifier = Modifier.fillMaxSize(),
+        )
+    } }
+}
+
+/** A câmera já gira a prévia para a tela em pé; com a tela deitada, compensa o giro (como no Camera2Basic). */
+private fun applyPreviewTransform(view: TextureView, bufW: Int, bufH: Int, displayDeg: Int) {
+    val vw = view.width.toFloat()
+    val vh = view.height.toFloat()
+    if (vw <= 0f || vh <= 0f || bufW <= 0 || bufH <= 0) return
+    val m = Matrix()
+    val cx = vw / 2
+    val cy = vh / 2
+    if (displayDeg == 90 || displayDeg == 270) {
+        val viewRect = RectF(0f, 0f, vw, vh)
+        val bufRect = RectF(0f, 0f, bufH.toFloat(), bufW.toFloat())
+        bufRect.offset(cx - bufRect.centerX(), cy - bufRect.centerY())
+        m.setRectToRect(viewRect, bufRect, Matrix.ScaleToFit.FILL)
+        val scale = maxOf(vh / bufH, vw / bufW)
+        m.postScale(scale, scale, cx, cy)
+        m.postRotate((displayDeg - 180).toFloat(), cx, cy)
+    } else if (displayDeg == 180) {
+        m.postRotate(180f, cx, cy)
+    }
+    view.setTransform(m)
 }
 
 // ----------------------------------------------------------------- conexão

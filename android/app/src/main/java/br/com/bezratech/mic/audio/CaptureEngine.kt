@@ -43,6 +43,11 @@ class CaptureEngine(
     }
 
     @Volatile var muted = false
+    /**
+     * `false` = o PC pediu só câmera: o microfone é liberado (some o indicador do Android), mas
+     * quadros de silêncio continuam saindo a cada 10 ms para manter a sessão e o relógio do PC.
+     */
+    @Volatile var micEnabled = true
     @Volatile private var gain = dbToLinear(settings.gainDb)
     @Volatile private var running = false
     private var thread: Thread? = null
@@ -159,6 +164,18 @@ class CaptureEngine(
             // Laço externo: se o microfone cair no meio (ligação, outro app, servidor de áudio
             // reiniciado), reabre sozinho em vez de derrubar a conexão com o PC.
             while (running) {
+                if (!micEnabled) {
+                    // ritmo pelo relógio (não acumula atraso): um quadro SILENT a cada 10 ms
+                    onLevel(0f)
+                    val t0 = System.nanoTime()
+                    var sent = 0L
+                    while (running && !micEnabled) {
+                        val due = (System.nanoTime() - t0) / 10_000_000L
+                        while (sent <= due) { sink.onFrame(seq++, null); nextSeq = seq; sent++ }
+                        Thread.sleep(5)
+                    }
+                    continue
+                }
                 val rec = openRecorder()
                 if (rec == null) {
                     // Nunca derruba a conexão: avisa (uma vez por erro diferente), manda silêncio
@@ -167,7 +184,7 @@ class CaptureEngine(
                     val msg = "Não consegui abrir o microfone: $lastError"
                     if (failures >= 3 && msg != reported) { reported = msg; onProblem(msg) }
                     val until = System.currentTimeMillis() + (if (failures < 3) 300 else 2000)
-                    while (running && System.currentTimeMillis() < until) {
+                    while (running && micEnabled && System.currentTimeMillis() < until) {
                         sink.onFrame(seq++, null); nextSeq = seq
                         Thread.sleep(10)
                     }
@@ -182,7 +199,7 @@ class CaptureEngine(
                     agc = runCatching { AutomaticGainControl.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
                 }
                 try {
-                    while (running) {
+                    while (running && micEnabled) {
                         var got = 0
                         while (got < n && running) {
                             val r = rec.read(shorts, got, n - got, AudioRecord.READ_BLOCKING)

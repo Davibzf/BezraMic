@@ -30,4 +30,6 @@ object BzIcons {
     val Refresh = icon("refresh", "M20 11a8 8 0 0 0-14.6-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.6 4.5L20 16M20 20v-4h-4")
     val Monitor = icon("monitor", "M3 5.5a1.5 1.5 0 0 1 1.5-1.5h15a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5h-15a1.5 1.5 0 0 1-1.5-1.5z", "M9 20h6M12 16v4")
     val Check = icon("check", "M5 12.5l4.5 4.5L19 7.5")
+    val Camera = icon("camera", "M3 8.5a2 2 0 0 1 2-2h1.6l1.4-2h8l1.4 2H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M9 12.5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0")
+    val SwitchCamera = icon("switchcamera", "M3 8.5a2 2 0 0 1 2-2h1.6l1.4-2h8l1.4 2H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M9 11.5a3 3 0 0 1 5.2-1.6M15 13.5a3 3 0 0 1-5.2 1.6M14.5 8.5v1.6h-1.6M9.5 16.5v-1.6h1.6")
 }

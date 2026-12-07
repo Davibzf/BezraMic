@@ -12,6 +12,18 @@ pub const PROTO_VERSION: u16 = 1;
 pub const TCP_PORT: u16 = 48650;
 pub const DISCOVERY_PORT: u16 = 48651;
 pub const MAX_FRAME: usize = 64 * 1024;
+/// Canal de vídeo (TCP, celular escuta) — desde 1.3.0.
+pub const VIDEO_PORT: u16 = 48652;
+/// Maior quadro aceito no canal de vídeo (`len` do enquadramento).
+pub const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
+/// Início do canal de vídeo: `"BZV1" ‖ u32 sessão ‖ [32] mac_v`.
+pub const VIDEO_MAGIC: &[u8; 4] = b"BZV1";
+pub const VIDEO_HELLO_LEN: usize = 4 + 4 + MAC_LEN;
+/// Limites do MEDIA_CAPS (o celular nunca manda mais que isso; acima é recusado).
+pub const MAX_CAMERAS: usize = 16;
+pub const MAX_SIZES: usize = 12;
+/// Maior lado aceito em `VIDEO_CONFIG`/`MEDIA_SET` (o OpenH264 vai até 3840×2160).
+pub const MAX_VIDEO_DIM: u16 = 4096;
 
 pub const NONCE_LEN: usize = 16;
 pub const MAC_LEN: usize = 32;
@@ -34,7 +46,49 @@ pub mod msg {
     /// Aviso do celular para o PC: `u8 nível (0 ok/limpa, 1 atenção, 2 erro)`, `str8 texto`.
     pub const NOTICE: u8 = 0x32;
     pub const BYE: u8 = 0x3F;
+    // ---- câmera / webcam (desde 1.3.0); só enviados a um celular com `CAP_VIDEO`
+    /// PC → cel: vazio, pede `MEDIA_CAPS`.
+    pub const MEDIA_QUERY: u8 = 0x40;
+    /// cel → PC: câmeras e tamanhos disponíveis.
+    pub const MEDIA_CAPS: u8 = 0x41;
+    /// PC → cel: o que transmitir (áudio, vídeo, câmera, tamanho, fps, bitrate, lanterna).
+    pub const MEDIA_SET: u8 = 0x42;
+    /// cel → PC: estado da câmera (resposta a todo `MEDIA_SET` e a cada mudança).
+    pub const VIDEO_STATUS: u8 = 0x43;
+    /// PC → cel: vazio, pede um quadro-chave.
+    pub const KEYFRAME: u8 = 0x44;
+    /// PC → cel: `u64 t_pc` (µs).
+    pub const CLOCK: u8 = 0x45;
+    /// cel → PC: `u64 t_pc` (eco), `u64 t_cel` (µs, relógio dos `ts_captura`).
+    pub const CLOCK_REPLY: u8 = 0x46;
 }
+
+/// Tipos de quadro do canal de vídeo (TCP 48652; só o celular escreve).
+pub mod vmsg {
+    pub const VIDEO_CONFIG: u8 = 0x50;
+    pub const VIDEO_FRAME: u8 = 0x51;
+}
+
+/// Bits de `HELLO.flags`.
+pub mod hello_flags {
+    /// O celular tem câmera e entende as mensagens de mídia (desde 1.3.0).
+    pub const CAP_VIDEO: u16 = 1 << 0;
+}
+
+/// Bits do `flags` da resposta de descoberta.
+pub mod discovery_flags {
+    pub const BUSY: u8 = 1 << 0;
+    pub const CAP_VIDEO: u8 = 1 << 1;
+}
+
+/// Bits de `MEDIA_SET.mídia`.
+pub mod media_bits {
+    pub const AUDIO: u8 = 1 << 0;
+    pub const VIDEO: u8 = 1 << 1;
+}
+
+/// Codec em `VIDEO_CONFIG`.
+pub const VIDEO_CODEC_H264: u8 = 1;
 
 /// Motivo no BYE enviado pelo celular.
 pub mod bye {
@@ -147,7 +201,127 @@ pub enum Message {
     SetMute(bool),
     Notice { level: u8, text: String },
     Bye(u8),
+    MediaQuery,
+    MediaCaps(MediaCaps),
+    MediaSet(MediaSet),
+    VideoStatus(VideoStatus),
+    Keyframe,
+    Clock(u64),
+    ClockReply { t_pc: u64, t_cel: u64 },
     Unknown(u8),
+}
+
+// ---------------------------------------------------------------- mídia (câmera)
+
+/// Lado da câmera no celular.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraFacing {
+    Front,
+    Back,
+    External,
+    Unknown(u8),
+}
+
+impl CameraFacing {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Front,
+            1 => Self::Back,
+            2 => Self::External,
+            x => Self::Unknown(x),
+        }
+    }
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Front => 0,
+            Self::Back => 1,
+            Self::External => 2,
+            Self::Unknown(x) => x,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraSize {
+    pub width: u16,
+    pub height: u16,
+    pub max_fps: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraInfo {
+    /// Identificador opaco do celular — devolvido como veio no `MEDIA_SET` (não exibir sem
+    /// passar por [`sanitize_text`]).
+    pub id: String,
+    pub facing: CameraFacing,
+    /// Rótulo para exibir (já limpo por [`sanitize_text`] na decodificação).
+    pub label: String,
+    pub torch: bool,
+    pub sizes: Vec<CameraSize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MediaCaps {
+    /// bit0: permissão de câmera concedida.
+    pub permission: bool,
+    /// bit1: vídeo disponível agora.
+    pub available: bool,
+    pub cameras: Vec<CameraInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSet {
+    pub audio: bool,
+    pub video: bool,
+    pub camera_id: String,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    /// 0 = automático.
+    pub kbps: u16,
+    pub torch: bool,
+}
+
+/// Estado da câmera em `VIDEO_STATUS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoState {
+    Off,
+    Starting,
+    Streaming,
+    Error,
+    Unknown(u8),
+}
+
+impl VideoState {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            1 => Self::Starting,
+            2 => Self::Streaming,
+            3 => Self::Error,
+            x => Self::Unknown(x),
+        }
+    }
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Starting => 1,
+            Self::Streaming => 2,
+            Self::Error => 3,
+            Self::Unknown(x) => x,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoStatus {
+    pub state: VideoState,
+    pub camera_id: String,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    /// Já limpo por [`sanitize_text`].
+    pub message: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -276,6 +450,44 @@ impl Message {
                 w.u8(*r);
                 w.finish()
             }
+            Message::MediaQuery => W::new(msg::MEDIA_QUERY).finish(),
+            Message::MediaCaps(c) => {
+                let mut w = W::new(msg::MEDIA_CAPS);
+                w.u8(c.permission as u8 | (c.available as u8) << 1);
+                let cams = &c.cameras[..c.cameras.len().min(MAX_CAMERAS)];
+                w.u8(cams.len() as u8);
+                for cam in cams {
+                    w.str8(&cam.id).u8(cam.facing.to_u8()).str8(&cam.label).u8(cam.torch as u8);
+                    let sizes = &cam.sizes[..cam.sizes.len().min(MAX_SIZES)];
+                    w.u8(sizes.len() as u8);
+                    for sz in sizes {
+                        w.u16(sz.width).u16(sz.height).u8(sz.max_fps);
+                    }
+                }
+                w.finish()
+            }
+            Message::MediaSet(m) => {
+                let mut w = W::new(msg::MEDIA_SET);
+                let media = if m.audio { media_bits::AUDIO } else { 0 } | if m.video { media_bits::VIDEO } else { 0 };
+                w.u8(media).str8(&m.camera_id).u16(m.width).u16(m.height).u8(m.fps).u16(m.kbps).u8(m.torch as u8);
+                w.finish()
+            }
+            Message::VideoStatus(v) => {
+                let mut w = W::new(msg::VIDEO_STATUS);
+                w.u8(v.state.to_u8()).str8(&v.camera_id).u16(v.width).u16(v.height).u8(v.fps).str8(&v.message);
+                w.finish()
+            }
+            Message::Keyframe => W::new(msg::KEYFRAME).finish(),
+            Message::Clock(t) => {
+                let mut w = W::new(msg::CLOCK);
+                w.u64(*t);
+                w.finish()
+            }
+            Message::ClockReply { t_pc, t_cel } => {
+                let mut w = W::new(msg::CLOCK_REPLY);
+                w.u64(*t_pc).u64(*t_cel);
+                w.finish()
+            }
             Message::Unknown(k) => W::new(*k).finish(),
         }
     }
@@ -326,10 +538,63 @@ impl Message {
             msg::SET_MUTE => Message::SetMute(r.u8()? != 0),
             msg::NOTICE => Message::Notice { level: r.u8()?, text: r.str8()? },
             msg::BYE => Message::Bye(r.u8().unwrap_or(0)),
+            msg::MEDIA_QUERY => Message::MediaQuery,
+            msg::MEDIA_CAPS => Message::MediaCaps(decode_media_caps(&mut r)?),
+            msg::MEDIA_SET => {
+                let media = r.u8()?;
+                Message::MediaSet(MediaSet {
+                    audio: media & media_bits::AUDIO != 0,
+                    video: media & media_bits::VIDEO != 0,
+                    camera_id: r.str8()?,
+                    width: r.u16()?,
+                    height: r.u16()?,
+                    fps: r.u8()?,
+                    kbps: r.u16()?,
+                    torch: r.u8()? & 1 != 0,
+                })
+            }
+            msg::VIDEO_STATUS => Message::VideoStatus(VideoStatus {
+                state: VideoState::from_u8(r.u8()?),
+                camera_id: r.str8()?,
+                width: r.u16()?,
+                height: r.u16()?,
+                fps: r.u8()?,
+                message: sanitize_text(&r.str8()?),
+            }),
+            msg::KEYFRAME => Message::Keyframe,
+            msg::CLOCK => Message::Clock(r.u64()?),
+            msg::CLOCK_REPLY => Message::ClockReply { t_pc: r.u64()?, t_cel: r.u64()? },
             k => Message::Unknown(k),
         };
         Ok(m)
     }
+}
+
+/// `MEDIA_CAPS` com limites estritos: mais de [`MAX_CAMERAS`] câmeras ou [`MAX_SIZES`]
+/// tamanhos por câmera é quadro malformado (nada é alocado além do que o quadro de 64 KiB cabe).
+fn decode_media_caps(r: &mut R<'_>) -> Result<MediaCaps, ProtoError> {
+    let flags = r.u8()?;
+    let n = usize::from(r.u8()?);
+    if n > MAX_CAMERAS {
+        return Err(ProtoError::Malformed);
+    }
+    let mut cameras = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = r.str8()?;
+        let facing = CameraFacing::from_u8(r.u8()?);
+        let label = sanitize_text(&r.str8()?);
+        let torch = r.u8()? & 1 != 0;
+        let ns = usize::from(r.u8()?);
+        if ns > MAX_SIZES {
+            return Err(ProtoError::Malformed);
+        }
+        let mut sizes = Vec::with_capacity(ns);
+        for _ in 0..ns {
+            sizes.push(CameraSize { width: r.u16()?, height: r.u16()?, max_fps: r.u8()? });
+        }
+        cameras.push(CameraInfo { id, facing, label, torch, sizes });
+    }
+    Ok(MediaCaps { permission: flags & 1 != 0, available: flags & 2 != 0, cameras })
 }
 
 /// Leitor de campos com verificação de limites: nunca entra em pânico com entrada
@@ -382,13 +647,18 @@ pub fn sanitize_text(s: &str) -> String {
 /// Lê um quadro TCP completo para `buf` (reaproveitado entre chamadas, sem alocação
 /// no caminho quente) e devolve a fatia `[tipo][payload]`.
 pub fn read_frame<'b, Rd: Read>(rd: &mut Rd, buf: &'b mut Vec<u8>) -> Result<&'b [u8], ProtoError> {
+    read_frame_max(rd, buf, MAX_FRAME)
+}
+
+/// Como [`read_frame`], com limite de tamanho próprio (canal de vídeo: [`MAX_VIDEO_FRAME`]).
+pub fn read_frame_max<'b, Rd: Read>(rd: &mut Rd, buf: &'b mut Vec<u8>, max: usize) -> Result<&'b [u8], ProtoError> {
     let mut len = [0u8; 4];
     rd.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
     if len == 0 {
         return Err(ProtoError::Malformed);
     }
-    if len > MAX_FRAME {
+    if len > max {
         return Err(ProtoError::TooLarge(len));
     }
     buf.resize(len, 0);
@@ -406,6 +676,7 @@ pub struct FrameReader {
     have: usize,
     want: usize,
     done: bool,
+    max: usize,
 }
 
 impl Default for FrameReader {
@@ -416,7 +687,13 @@ impl Default for FrameReader {
 
 impl FrameReader {
     pub fn new() -> Self {
-        FrameReader { buf: vec![0; 4096], have: 0, want: 4, done: false }
+        Self::with_max(MAX_FRAME)
+    }
+
+    /// Leitor com limite de quadro próprio (canal de vídeo: [`MAX_VIDEO_FRAME`]). O buffer
+    /// cresce até o maior quadro visto e é reaproveitado — sem alocação por quadro.
+    pub fn with_max(max: usize) -> Self {
+        FrameReader { buf: vec![0; 4096], have: 0, want: 4, done: false, max }
     }
 
     /// `Ok(Some(quadro))` com um quadro completo (`[tipo][payload]`), `Ok(None)` se o tempo
@@ -436,7 +713,7 @@ impl FrameReader {
                     if len == 0 {
                         return Err(ProtoError::Malformed);
                     }
-                    if len > MAX_FRAME {
+                    if len > self.max {
                         return Err(ProtoError::TooLarge(len));
                     }
                     self.want = 4 + len;
@@ -521,6 +798,8 @@ pub struct DiscoveryReply {
     pub version: u16,
     pub tcp_port: u16,
     pub busy: bool,
+    /// Celular com câmera (bit1 de `flags`, desde 1.3.0).
+    pub cap_video: bool,
     pub device_id: [u8; DEVICE_ID_LEN],
     pub name: String,
 }
@@ -537,10 +816,14 @@ pub fn parse_discovery_reply(b: &[u8]) -> Option<DiscoveryReply> {
         return None;
     }
     let mut r = R(&b[4..]);
+    let version = r.u16().ok()?;
+    let tcp_port = r.u16().ok()?;
+    let flags = r.u8().ok()?;
     Some(DiscoveryReply {
-        version: r.u16().ok()?,
-        tcp_port: r.u16().ok()?,
-        busy: r.u8().ok()? & 1 != 0,
+        version,
+        tcp_port,
+        busy: flags & discovery_flags::BUSY != 0,
+        cap_video: flags & discovery_flags::CAP_VIDEO != 0,
         device_id: r.arr().ok()?,
         name: r.str8().ok()?,
     })
@@ -550,7 +833,7 @@ pub fn build_discovery_reply(d: &DiscoveryReply) -> Vec<u8> {
     let mut v = DISCOVER_REPLY.to_vec();
     v.extend_from_slice(&d.version.to_le_bytes());
     v.extend_from_slice(&d.tcp_port.to_le_bytes());
-    v.push(d.busy as u8);
+    v.push(if d.busy { discovery_flags::BUSY } else { 0 } | if d.cap_video { discovery_flags::CAP_VIDEO } else { 0 });
     v.extend_from_slice(&d.device_id);
     let n = truncate_utf8(&d.name, 255);
     v.push(n.len() as u8);
@@ -567,6 +850,118 @@ pub fn punch_packet(session_id: u32) -> [u8; 8] {
 
 pub fn device_id_hex(id: &[u8; DEVICE_ID_LEN]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------- canal de vídeo
+
+/// Primeiros 40 bytes do canal de vídeo: `"BZV1" ‖ u32 sessão ‖ [32] mac_v`.
+pub fn video_hello(session_id: u32, mac_v: &[u8; MAC_LEN]) -> [u8; VIDEO_HELLO_LEN] {
+    let mut h = [0u8; VIDEO_HELLO_LEN];
+    h[..4].copy_from_slice(VIDEO_MAGIC);
+    h[4..8].copy_from_slice(&session_id.to_le_bytes());
+    h[8..].copy_from_slice(mac_v);
+    h
+}
+
+/// Lado do celular (simulador/testes): `(sessão, mac_v)` ou `None` se não for um BZV1.
+pub fn parse_video_hello(b: &[u8]) -> Option<(u32, [u8; MAC_LEN])> {
+    let (magic, rest) = b.split_first_chunk::<4>()?;
+    if magic != VIDEO_MAGIC || rest.len() != 4 + MAC_LEN {
+        return None;
+    }
+    let mut r = R(rest);
+    Some((r.u32().ok()?, r.arr().ok()?))
+}
+
+/// `VIDEO_CONFIG`: parâmetros do codificador. Reenviado sempre que o codificador reinicia.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoConfig {
+    /// [`VIDEO_CODEC_H264`] = H.264 Annex B (único definido).
+    pub codec: u8,
+    /// Como sai do codificador (antes da rotação).
+    pub width: u16,
+    pub height: u16,
+    /// 0/90/180/270 — graus no sentido horário para exibir em pé.
+    pub rotation: u16,
+    /// Espelhar na exibição (câmera frontal).
+    pub mirror: bool,
+    pub fps: u8,
+    /// SPS + PPS em Annex B.
+    pub sps_pps: Vec<u8>,
+}
+
+/// `VIDEO_FRAME` decodificado sem cópia (a unidade de acesso aponta para o buffer de leitura).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoFramePacket<'a> {
+    pub seq: u32,
+    /// µs no relógio do celular (o mesmo do `CLOCK_REPLY`).
+    pub capture_ts_us: u64,
+    pub keyframe: bool,
+    /// Unidade de acesso H.264 em Annex B.
+    pub au: &'a [u8],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoMsg<'a> {
+    Config(VideoConfig),
+    Frame(VideoFramePacket<'a>),
+    /// Tipo desconhecido (versão futura): ignorado.
+    Unknown(u8),
+}
+
+/// Decodifica `[u8 tipo][payload]` do canal de vídeo com validação estrita: rotação fora de
+/// 0/90/180/270, dimensões zeradas ou acima de [`MAX_VIDEO_DIM`] e quadros sem dados são
+/// recusados como [`ProtoError::Malformed`].
+pub fn parse_video_msg(frame: &[u8]) -> Result<VideoMsg<'_>, ProtoError> {
+    let (&kind, p) = frame.split_first().ok_or(ProtoError::Malformed)?;
+    if p.len() > MAX_VIDEO_FRAME {
+        return Err(ProtoError::TooLarge(p.len()));
+    }
+    let mut r = R(p);
+    match kind {
+        vmsg::VIDEO_CONFIG => {
+            let codec = r.u8()?;
+            let width = r.u16()?;
+            let height = r.u16()?;
+            let rotation = r.u16()?;
+            let flags = r.u8()?;
+            let fps = r.u8()?;
+            if !(1..=MAX_VIDEO_DIM).contains(&width) || !(1..=MAX_VIDEO_DIM).contains(&height) || !matches!(rotation, 0 | 90 | 180 | 270) {
+                return Err(ProtoError::Malformed);
+            }
+            Ok(VideoMsg::Config(VideoConfig { codec, width, height, rotation, mirror: flags & 1 != 0, fps, sps_pps: r.rest().to_vec() }))
+        }
+        vmsg::VIDEO_FRAME => {
+            let seq = r.u32()?;
+            let capture_ts_us = r.u64()?;
+            let flags = r.u8()?;
+            let au = r.rest();
+            if au.is_empty() {
+                return Err(ProtoError::Malformed);
+            }
+            Ok(VideoMsg::Frame(VideoFramePacket { seq, capture_ts_us, keyframe: flags & 1 != 0, au }))
+        }
+        k => Ok(VideoMsg::Unknown(k)),
+    }
+}
+
+/// Monta um `VIDEO_CONFIG` completo (com prefixo de tamanho) — simulador e testes.
+pub fn build_video_config(c: &VideoConfig) -> Vec<u8> {
+    let mut w = W::new(vmsg::VIDEO_CONFIG);
+    w.u8(c.codec).u16(c.width).u16(c.height).u16(c.rotation).u8(c.mirror as u8).u8(c.fps).bytes(&c.sps_pps);
+    w.finish()
+}
+
+/// Monta um `VIDEO_FRAME` completo em `out` (reaproveitado) — simulador e testes.
+pub fn build_video_frame(out: &mut Vec<u8>, seq: u32, capture_ts_us: u64, keyframe: bool, au: &[u8]) {
+    out.clear();
+    let len = (1 + 4 + 8 + 1 + au.len()) as u32;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.push(vmsg::VIDEO_FRAME);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&capture_ts_us.to_le_bytes());
+    out.push(keyframe as u8);
+    out.extend_from_slice(au);
 }
 
 #[cfg(test)]
@@ -665,6 +1060,175 @@ mod tests {
         roundtrip(Message::Notice { level: 2, text: "Microfone: permissão negada".into() });
         roundtrip(Message::SetMute(true));
         roundtrip(Message::Bye(2));
+        roundtrip(Message::MediaQuery);
+        roundtrip(Message::MediaCaps(sample_caps()));
+        roundtrip(Message::MediaCaps(MediaCaps::default()));
+        roundtrip(Message::MediaSet(MediaSet {
+            audio: true,
+            video: true,
+            camera_id: "0".into(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            kbps: 0,
+            torch: true,
+        }));
+        roundtrip(Message::VideoStatus(VideoStatus {
+            state: VideoState::Streaming,
+            camera_id: "1".into(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            message: "ok".into(),
+        }));
+        roundtrip(Message::Keyframe);
+        roundtrip(Message::Clock(0x0102030405060708));
+        roundtrip(Message::ClockReply { t_pc: 1, t_cel: u64::MAX });
+    }
+
+    pub(super) fn sample_caps() -> MediaCaps {
+        MediaCaps {
+            permission: true,
+            available: true,
+            cameras: vec![
+                CameraInfo {
+                    id: "0".into(),
+                    facing: CameraFacing::Back,
+                    label: "Traseira · grande-angular".into(),
+                    torch: true,
+                    sizes: vec![CameraSize { width: 1920, height: 1080, max_fps: 30 }, CameraSize { width: 1280, height: 720, max_fps: 60 }],
+                },
+                CameraInfo { id: "1".into(), facing: CameraFacing::Front, label: "Frontal".into(), torch: false, sizes: vec![] },
+            ],
+        }
+    }
+
+    /// Bytes fixados do contrato (docs/PROTOCOL.md): se mudar, o PC deixa de conversar com o celular.
+    #[test]
+    fn media_wire_format_is_fixed() {
+        let set = Message::MediaSet(MediaSet {
+            audio: false,
+            video: true,
+            camera_id: "1".into(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            kbps: 2500,
+            torch: false,
+        })
+        .encode();
+        assert_eq!(set, [12, 0, 0, 0, 0x42, 0b10, 1, b'1', 0x00, 0x05, 0xD0, 0x02, 30, 0xC4, 0x09, 0]);
+        assert_eq!(Message::Clock(1).encode(), [9, 0, 0, 0, 0x45, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(Message::Keyframe.encode(), [1, 0, 0, 0, 0x44]);
+        assert_eq!(Message::MediaQuery.encode(), [1, 0, 0, 0, 0x40]);
+        let caps = Message::MediaCaps(MediaCaps {
+            permission: true,
+            available: false,
+            cameras: vec![CameraInfo {
+                id: "0".into(),
+                facing: CameraFacing::Back,
+                label: "T".into(),
+                torch: true,
+                sizes: vec![CameraSize { width: 640, height: 480, max_fps: 30 }],
+            }],
+        })
+        .encode();
+        assert_eq!(caps, [15, 0, 0, 0, 0x41, 0b01, 1, 1, b'0', 1, 1, b'T', 1, 1, 0x80, 0x02, 0xE0, 0x01, 30]);
+    }
+
+    #[test]
+    fn media_caps_limits_and_sanitizing() {
+        // 17 câmeras: recusado
+        let mut b = vec![msg::MEDIA_CAPS, 3, 17];
+        assert!(Message::decode(&b).is_err());
+        // 13 tamanhos: recusado
+        b = vec![msg::MEDIA_CAPS, 3, 1, 1, b'0', 0, 0, 0, 13];
+        b.extend(std::iter::repeat_n(0u8, 13 * 5));
+        assert!(Message::decode(&b).is_err());
+        // 12 tamanhos: aceito
+        b = vec![msg::MEDIA_CAPS, 3, 1, 1, b'0', 0, 0, 0, 12];
+        b.extend(std::iter::repeat_n(1u8, 12 * 5));
+        assert!(matches!(Message::decode(&b), Ok(Message::MediaCaps(c)) if c.cameras[0].sizes.len() == 12));
+        // rótulo e mensagem com controle/bidi são limpos
+        let mut c = sample_caps();
+        c.cameras[0].label = "Tra\nseira\u{202E}".into();
+        let enc = Message::MediaCaps(c).encode();
+        let Message::MediaCaps(d) = Message::decode(&enc[4..]).unwrap() else { panic!() };
+        assert_eq!(d.cameras[0].label, "Traseira");
+        let st = Message::VideoStatus(VideoStatus {
+            state: VideoState::Error,
+            camera_id: "0".into(),
+            width: 0,
+            height: 0,
+            fps: 0,
+            message: "\x1b[31mfalhou\n".into(),
+        })
+        .encode();
+        let Message::VideoStatus(v) = Message::decode(&st[4..]).unwrap() else { panic!() };
+        assert_eq!(v.message, "[31mfalhou");
+    }
+
+    #[test]
+    fn video_channel_roundtrip() {
+        let h = video_hello(0xA1B2C3D4, &[7; 32]);
+        assert_eq!(&h[..8], &[b'B', b'Z', b'V', b'1', 0xD4, 0xC3, 0xB2, 0xA1]);
+        assert_eq!(parse_video_hello(&h), Some((0xA1B2C3D4, [7; 32])));
+        assert_eq!(parse_video_hello(&h[..39]), None);
+        let mut bad = h;
+        bad[0] = b'X';
+        assert_eq!(parse_video_hello(&bad), None);
+
+        let cfg = VideoConfig { codec: 1, width: 1280, height: 720, rotation: 90, mirror: true, fps: 30, sps_pps: vec![0, 0, 0, 1, 0x67, 1, 2] };
+        let enc = build_video_config(&cfg);
+        let mut cur = io::Cursor::new(enc);
+        let mut buf = Vec::new();
+        let f = read_frame_max(&mut cur, &mut buf, MAX_VIDEO_FRAME).unwrap();
+        assert_eq!(parse_video_msg(f).unwrap(), VideoMsg::Config(cfg));
+
+        let mut out = Vec::new();
+        build_video_frame(&mut out, 9, 123_456_789, true, &[0, 0, 0, 1, 0x65, 9]);
+        let mut cur = io::Cursor::new(out);
+        let f = read_frame_max(&mut cur, &mut buf, MAX_VIDEO_FRAME).unwrap();
+        assert_eq!(
+            parse_video_msg(f).unwrap(),
+            VideoMsg::Frame(VideoFramePacket { seq: 9, capture_ts_us: 123_456_789, keyframe: true, au: &[0, 0, 0, 1, 0x65, 9] })
+        );
+        assert_eq!(parse_video_msg(&[0x5F, 1, 2]).unwrap(), VideoMsg::Unknown(0x5F));
+    }
+
+    #[test]
+    fn video_config_validation() {
+        let base = VideoConfig { codec: 1, width: 640, height: 480, rotation: 0, mirror: false, fps: 30, sps_pps: vec![] };
+        for (w, h, rot) in [(0, 480, 0), (640, 0, 0), (4097, 480, 0), (640, 480, 45), (640, 480, 360)] {
+            let c = VideoConfig { width: w, height: h, rotation: rot, ..base.clone() };
+            assert!(parse_video_msg(&build_video_config(&c)[4..]).is_err(), "{w}x{h} rot {rot}");
+        }
+        // quadro sem unidade de acesso
+        let mut out = Vec::new();
+        build_video_frame(&mut out, 1, 1, false, &[]);
+        assert!(parse_video_msg(&out[4..]).is_err());
+    }
+
+    #[test]
+    fn video_frame_limit() {
+        let mut cur = io::Cursor::new((MAX_VIDEO_FRAME as u32 + 1).to_le_bytes().to_vec());
+        assert!(matches!(read_frame_max(&mut cur, &mut Vec::new(), MAX_VIDEO_FRAME), Err(ProtoError::TooLarge(_))));
+        let mut fr = FrameReader::with_max(MAX_VIDEO_FRAME);
+        let mut cur = io::Cursor::new((MAX_VIDEO_FRAME as u32 + 1).to_le_bytes().to_vec());
+        assert!(matches!(fr.poll(&mut cur), Err(ProtoError::TooLarge(_))));
+        // exatamente no limite: aceito pelo enquadramento
+        let mut fr = FrameReader::with_max(MAX_VIDEO_FRAME);
+        let mut b = (MAX_VIDEO_FRAME as u32).to_le_bytes().to_vec();
+        b.push(vmsg::VIDEO_FRAME);
+        b.resize(4 + MAX_VIDEO_FRAME, 0xAA);
+        let mut cur = io::Cursor::new(b);
+        let f = fr.poll(&mut cur).unwrap().unwrap();
+        assert_eq!(f.len(), MAX_VIDEO_FRAME);
+        assert!(parse_video_msg(f).is_ok());
+        // o controle continua limitado a 64 KiB
+        let mut fr = FrameReader::new();
+        let mut cur = io::Cursor::new((MAX_FRAME as u32 + 1).to_le_bytes().to_vec());
+        assert!(matches!(fr.poll(&mut cur), Err(ProtoError::TooLarge(_))));
     }
 
     #[test]
@@ -690,7 +1254,7 @@ mod tests {
 
     #[test]
     fn discovery_roundtrip() {
-        let d = DiscoveryReply { version: 1, tcp_port: 48650, busy: true, device_id: [3; 8], name: "Pixel".into() };
+        let d = DiscoveryReply { version: 1, tcp_port: 48650, busy: true, cap_video: true, device_id: [3; 8], name: "Pixel".into() };
         assert_eq!(parse_discovery_reply(&build_discovery_reply(&d)).unwrap(), d);
         assert!(parse_discovery_reply(b"nope").is_none());
     }
@@ -721,7 +1285,19 @@ mod fuzz_tests {
             Message::State(PhoneState { muted: false, battery: 1, source: 0 }).encode(),
             Message::Notice { level: 1, text: "oi".into() }.encode(),
             Message::Bye(1).encode(),
+            Message::MediaQuery.encode(),
+            Message::MediaCaps(super::tests::sample_caps()).encode(),
+            Message::MediaSet(MediaSet { audio: true, video: false, camera_id: "0".into(), width: 640, height: 480, fps: 30, kbps: 0, torch: false }).encode(),
+            Message::VideoStatus(VideoStatus { state: VideoState::Starting, camera_id: "0".into(), width: 1, height: 2, fps: 3, message: "x".into() })
+                .encode(),
+            Message::Keyframe.encode(),
+            Message::Clock(5).encode(),
+            Message::ClockReply { t_pc: 5, t_cel: 6 }.encode(),
+            build_video_config(&VideoConfig { codec: 1, width: 640, height: 480, rotation: 270, mirror: true, fps: 30, sps_pps: vec![0, 0, 1, 0x67] }),
         ];
+        let mut vf = Vec::new();
+        build_video_frame(&mut vf, 1, 2, true, &[0, 0, 0, 1, 0x65, 1, 2, 3]);
+        v.push(vf);
         let mut a = Vec::new();
         build_audio(&mut a, 3, Some(&[7u8; 960]), Some(Some(&[8u8; 960])));
         v.push(Message::Audio(a).encode());
@@ -736,6 +1312,7 @@ mod fuzz_tests {
             // todas as truncagens
             for n in 0..=body.len() {
                 let _ = Message::decode(&body[..n]);
+                let _ = parse_video_msg(&body[..n]);
             }
             // trocas de bits aleatórias
             for _ in 0..500 {
@@ -743,6 +1320,7 @@ mod fuzz_tests {
                 let i = rng.gen_range(0..b.len());
                 b[i] ^= 1 << rng.gen_range(0..8);
                 let _ = Message::decode(&b);
+                let _ = parse_video_msg(&b);
             }
         }
     }
@@ -760,6 +1338,14 @@ mod fuzz_tests {
             let mut d = DISCOVER_REPLY.to_vec();
             d.extend_from_slice(&b);
             let _ = parse_discovery_reply(&d);
+            let _ = parse_video_msg(&b);
+            let _ = parse_video_hello(&b);
+            for k in [msg::MEDIA_CAPS, msg::MEDIA_SET, msg::VIDEO_STATUS, msg::CLOCK_REPLY, vmsg::VIDEO_CONFIG, vmsg::VIDEO_FRAME] {
+                let mut t = vec![k];
+                t.extend_from_slice(&b);
+                let _ = Message::decode(&t);
+                let _ = parse_video_msg(&t);
+            }
             // str8 com tamanho maior que o restante
             let mut r = R(&b);
             let _ = r.str8();

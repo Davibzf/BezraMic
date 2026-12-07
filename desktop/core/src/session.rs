@@ -14,8 +14,11 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::auth;
+use crate::clock::{self, ClockEstimate, ClockSync};
 use crate::playout::{Playout, StreamFormat};
 use crate::protocol::*;
+pub use crate::video::{MediaEvent, VideoHub, VideoOptions};
+use crate::video::{KeyframeRequester, VideoChannelParams, VideoClient};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,6 +33,89 @@ const POLL_EVERY: Duration = Duration::from_millis(200);
 /// Teto para o "tente de novo em" informado pelo celular. O AUTH_FAIL chega antes de o
 /// celular provar que conhece o PIN, então um impostor na rede poderia pedir horas de espera.
 const MAX_RETRY_AFTER_MS: u32 = 5 * 60 * 1000;
+/// Troca de relógio: rajada no início (estimativa boa logo de cara) e depois periódica.
+const CLOCK_BURST: u32 = 6;
+const CLOCK_BURST_EVERY: Duration = Duration::from_millis(60);
+const CLOCK_EVERY: Duration = Duration::from_secs(2);
+
+/// O que o usuário escolheu transmitir (vira `MEDIA_SET`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSelection {
+    pub audio: bool,
+    pub video: bool,
+    /// Id de [`CameraInfo::id`] (vazio = o celular escolhe).
+    pub camera_id: String,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    /// 0 = automático.
+    pub kbps: u16,
+    pub torch: bool,
+}
+
+impl MediaSelection {
+    /// Só áudio (como antes da 1.3.0).
+    pub fn audio_only() -> Self {
+        Self { audio: true, video: false, camera_id: String::new(), width: 1280, height: 720, fps: 30, kbps: 0, torch: false }
+    }
+
+    fn to_msg(&self) -> MediaSet {
+        MediaSet {
+            audio: self.audio,
+            video: self.video,
+            camera_id: self.camera_id.clone(),
+            width: self.width.min(MAX_VIDEO_DIM),
+            height: self.height.min(MAX_VIDEO_DIM),
+            fps: self.fps,
+            kbps: self.kbps,
+            torch: self.torch,
+        }
+    }
+}
+
+impl Default for MediaSelection {
+    fn default() -> Self {
+        Self::audio_only()
+    }
+}
+
+/// Opções de mídia de uma sessão ([`Session::start_with_media`]).
+#[derive(Default)]
+pub struct MediaOptions {
+    /// Canal para os [`MediaEvent`] (separado dos [`SessionEvent`]).
+    pub events: Option<Sender<MediaEvent>>,
+    /// Endereço do canal de vídeo. `None` = IP do controle : [`VIDEO_PORT`] (Wi-Fi: o celular;
+    /// USB: `127.0.0.1:48652`, que exige `adb forward tcp:48652 tcp:48652`).
+    pub video_addr: Option<SocketAddr>,
+    /// Seleção aplicada assim que conectar (reconexões: passe a escolha atual do usuário).
+    pub selection: Option<MediaSelection>,
+    pub video: VideoOptions,
+    /// Destino dos quadros. Passe o mesmo `Arc` a cada sessão nova para os consumidores não
+    /// precisarem assinar de novo. `None` = um novo por sessão.
+    pub hub: Option<Arc<VideoHub>>,
+}
+
+/// O que se sabe da mídia do celular agora.
+#[derive(Debug, Clone, Default)]
+pub struct PhoneMedia {
+    /// `None` antes de conectar; `Some(false)` = app antigo (só áudio).
+    pub cap_video: Option<bool>,
+    pub caps: Option<MediaCaps>,
+    pub status: Option<VideoStatus>,
+    /// Última seleção pedida.
+    pub selection: Option<MediaSelection>,
+    pub video_channel_running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MediaError {
+    #[error("o app do celular é antigo e não envia vídeo — atualize o app do celular para usar a câmera")]
+    Unsupported,
+    #[error("falha ao enviar o comando ao celular")]
+    SendFailed,
+    #[error("falha ao iniciar o vídeo: {0}")]
+    Start(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct ConnectParams {
@@ -73,20 +159,167 @@ pub struct Session {
     stop: Arc<AtomicBool>,
     writer: Arc<Mutex<Option<TcpStream>>>,
     pub net: Arc<NetStats>,
+    media: Arc<MediaCtl>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// Dados do handshake que o canal de vídeo precisa (`mac_v`).
+#[derive(Clone)]
+struct ConnKeys {
+    session_id: u32,
+    mac_v: [u8; MAC_LEN],
+    video_addr: SocketAddr,
+}
+
+#[derive(Default)]
+struct MediaState {
+    conn: Option<ConnKeys>,
+    cap_video: Option<bool>,
+    caps: Option<MediaCaps>,
+    status: Option<VideoStatus>,
+    desired: Option<MediaSelection>,
+    client: Option<VideoClient>,
+}
+
+/// Controle de mídia da sessão: seleção, capacidades, relógio e o cliente de vídeo.
+struct MediaCtl {
+    state: Mutex<MediaState>,
+    events: Option<Sender<MediaEvent>>,
+    video_addr: Option<SocketAddr>,
+    opts: VideoOptions,
+    hub: Arc<VideoHub>,
+    clock: Arc<ClockSync>,
+    streaming: Arc<AtomicBool>,
+    writer: Arc<Mutex<Option<TcpStream>>>,
+    keyframe: Arc<KeyframeRequester>,
+}
+
+/// Escreve uma mensagem no canal de controle; em falha derruba a conexão (escrita parcial
+/// deixaria o fluxo dessincronizado) e a thread de sessão relata a queda.
+fn send_ctrl(writer: &Mutex<Option<TcpStream>>, m: &Message) -> bool {
+    match writer.lock().as_mut() {
+        Some(w) => {
+            if write_msg(w, m).is_err() {
+                let _ = w.shutdown(Shutdown::Both);
+                false
+            } else {
+                true
+            }
+        }
+        None => false,
+    }
+}
+
+impl MediaCtl {
+    fn emit(&self, e: MediaEvent) {
+        if let Some(tx) = &self.events {
+            let _ = tx.send(e);
+        }
+    }
+
+    /// Sessão autenticada.
+    fn on_connected(&self, keys: ConnKeys, cap_video: bool) {
+        let mut st = self.state.lock();
+        st.conn = Some(keys);
+        st.cap_video = Some(cap_video);
+        self.emit(MediaEvent::Capabilities { cap_video });
+        if !cap_video {
+            if st.desired.as_ref().is_some_and(|d| d.video) {
+                log::warn!("o celular não tem CAP_VIDEO: seguindo só com áudio");
+            }
+            return;
+        }
+        send_ctrl(&self.writer, &Message::MediaQuery);
+        if let Some(sel) = st.desired.clone() {
+            let _ = self.apply(&mut st, &sel);
+        }
+    }
+
+    fn on_disconnected(&self) {
+        let client = {
+            let mut st = self.state.lock();
+            st.conn = None;
+            st.status = None;
+            st.client.take()
+        };
+        if let Some(c) = client {
+            c.stop();
+        }
+        self.streaming.store(false, Relaxed);
+        self.hub.clear();
+    }
+
+    /// Envia o `MEDIA_SET` e liga/desliga o canal de vídeo. Chamado com o estado travado.
+    fn apply(&self, st: &mut MediaState, sel: &MediaSelection) -> Result<(), MediaError> {
+        let Some(keys) = st.conn.clone() else { return Ok(()) };
+        if st.cap_video != Some(true) {
+            return if sel.video { Err(MediaError::Unsupported) } else { Ok(()) };
+        }
+        if sel.video && st.client.is_none() {
+            // abre o canal antes do MEDIA_SET: o VIDEO_CONFIG + quadro-chave do codificador
+            // novo encontram o canal pronto
+            self.hub.stats.reset();
+            let params = VideoChannelParams { addr: keys.video_addr, session_id: keys.session_id, mac_v: keys.mac_v, options: self.opts };
+            let c = VideoClient::start(params, self.hub.clone(), self.clock.clone(), self.keyframe.clone(), self.streaming.clone(), self.events.clone())
+                .map_err(|e| MediaError::Start(e.to_string()))?;
+            st.client = Some(c);
+        }
+        if !send_ctrl(&self.writer, &Message::MediaSet(sel.to_msg())) {
+            return Err(MediaError::SendFailed);
+        }
+        if !sel.video {
+            if let Some(c) = st.client.take() {
+                c.stop();
+            }
+            self.streaming.store(false, Relaxed);
+            self.hub.clear();
+        }
+        Ok(())
+    }
+
+    fn on_status(&self, v: VideoStatus) {
+        self.streaming.store(v.state == VideoState::Streaming, Relaxed);
+        log::info!("câmera do celular: {:?} {} {}x{} {} fps {}", v.state, sanitize_text(&v.camera_id), v.width, v.height, v.fps, v.message);
+        self.state.lock().status = Some(v.clone());
+        self.emit(MediaEvent::VideoStatus(v));
+    }
+
+    fn on_caps(&self, c: MediaCaps) {
+        log::info!("câmeras do celular: {} (permissão {}, disponível {})", c.cameras.len(), c.permission, c.available);
+        self.state.lock().caps = Some(c.clone());
+        self.emit(MediaEvent::MediaCaps(c));
+    }
 }
 
 impl Session {
     pub fn start(p: ConnectParams, playout: Arc<Playout>, events: Sender<SessionEvent>) -> Session {
+        Self::start_with_media(p, playout, events, MediaOptions::default())
+    }
+
+    /// Como [`Session::start`], com câmera: eventos de mídia, seleção inicial e destino dos quadros.
+    pub fn start_with_media(p: ConnectParams, playout: Arc<Playout>, events: Sender<SessionEvent>, mo: MediaOptions) -> Session {
         let stop = Arc::new(AtomicBool::new(false));
         let writer: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
         let net = Arc::new(NetStats::default());
-        let (s2, w2, n2) = (stop.clone(), writer.clone(), net.clone());
+        let w_kf = writer.clone();
+        let media = Arc::new(MediaCtl {
+            state: Mutex::new(MediaState { desired: mo.selection, ..Default::default() }),
+            events: mo.events,
+            video_addr: mo.video_addr,
+            opts: mo.video,
+            hub: mo.hub.unwrap_or_default(),
+            clock: Arc::new(ClockSync::new()),
+            streaming: Arc::new(AtomicBool::new(false)),
+            writer: writer.clone(),
+            keyframe: KeyframeRequester::new(move || send_ctrl(&w_kf, &Message::Keyframe)),
+        });
+        let (s2, w2, n2, m2) = (stop.clone(), writer.clone(), net.clone(), media.clone());
         let handle = thread::Builder::new()
             .name("bzmic-session".into())
             .spawn(move || {
                 let _ = events.send(SessionEvent::Connecting);
-                let res = run(&p, &playout, &events, &s2, &w2, &n2);
+                let res = run(&p, &playout, &events, &s2, &w2, &n2, &m2);
+                m2.on_disconnected();
                 playout.stop();
                 *w2.lock() = None;
                 let by_user = s2.load(Relaxed);
@@ -106,16 +339,68 @@ impl Session {
                 }
             })
             .expect("thread de sessão");
-        Session { stop, writer, net, handle: Some(handle) }
+        Session { stop, writer, net, media, handle: Some(handle) }
     }
 
     pub fn set_mute(&self, muted: bool) {
-        if let Some(w) = self.writer.lock().as_mut() {
-            if write_msg(w, &Message::SetMute(muted)).is_err() {
-                // escrita parcial deixaria o fluxo dessincronizado: derruba a conexão e
-                // deixa a thread de sessão relatar a queda
-                let _ = w.shutdown(Shutdown::Both);
-            }
+        send_ctrl(&self.writer, &Message::SetMute(muted));
+    }
+
+    /// Escolhe o que transmitir: só áudio, só câmera ou os dois (e câmera, tamanho, fps,
+    /// bitrate, lanterna). Antes de conectar, guarda e aplica ao conectar. Com um celular sem
+    /// `CAP_VIDEO`, pedir vídeo devolve [`MediaError::Unsupported`] e nada é enviado.
+    ///
+    /// Pode ser chamado de qualquer thread; ao desligar o vídeo espera as threads de vídeo
+    /// terminarem (poucos ms: o socket é fechado na hora).
+    pub fn set_media(&self, sel: MediaSelection) -> Result<(), MediaError> {
+        let mut st = self.media.state.lock();
+        st.desired = Some(sel.clone());
+        if st.cap_video == Some(false) && sel.video {
+            return Err(MediaError::Unsupported);
+        }
+        self.media.apply(&mut st, &sel)
+    }
+
+    /// Pede de novo a lista de câmeras (`MEDIA_QUERY`); a resposta chega como
+    /// [`MediaEvent::MediaCaps`].
+    pub fn query_media(&self) -> Result<(), MediaError> {
+        if self.media.state.lock().cap_video != Some(true) {
+            return Err(MediaError::Unsupported);
+        }
+        send_ctrl(&self.writer, &Message::MediaQuery).then_some(()).ok_or(MediaError::SendFailed)
+    }
+
+    /// Pede um quadro-chave (no máximo 1 a cada 400 ms). `false` se não foi enviado.
+    pub fn request_keyframe(&self) -> bool {
+        self.media.state.lock().cap_video == Some(true) && self.media.keyframe.request()
+    }
+
+    /// Capacidades e estado da câmera do celular.
+    pub fn phone_media(&self) -> PhoneMedia {
+        let st = self.media.state.lock();
+        PhoneMedia {
+            cap_video: st.cap_video,
+            caps: st.caps.clone(),
+            status: st.status.clone(),
+            selection: st.desired.clone(),
+            video_channel_running: st.client.as_ref().is_some_and(|c| c.is_running()),
+        }
+    }
+
+    /// Destino dos quadros de vídeo (último quadro, assinaturas, estatísticas).
+    pub fn video(&self) -> Arc<VideoHub> {
+        self.media.hub.clone()
+    }
+
+    /// Deslocamento estimado entre o relógio do celular e o do PC ([`clock::now_us`]).
+    pub fn clock(&self) -> Option<ClockEstimate> {
+        self.media.clock.estimate()
+    }
+
+    /// Derruba o canal de vídeo atual (diagnóstico/testes); ele se refaz sozinho.
+    pub fn drop_video_channel(&self) {
+        if let Some(c) = self.media.state.lock().client.as_ref() {
+            c.drop_channel();
         }
     }
 
@@ -233,6 +518,7 @@ fn run(
     stop: &Arc<AtomicBool>,
     writer: &Arc<Mutex<Option<TcpStream>>>,
     net: &Arc<NetStats>,
+    media: &Arc<MediaCtl>,
 ) -> Result<(), RunError> {
     let mut tcp = TcpStream::connect_timeout(&p.addr, CONNECT_TIMEOUT).map_err(|e| RunError::from(ProtoError::Io(e)))?;
     tcp.set_nodelay(true).ok();
@@ -286,8 +572,25 @@ fn run(
         frame_samples: ok.frame_samples,
         redundancy: ok.flags & 1 != 0,
     };
-    log::info!("conectado a {} ({:?}, {} Hz, {} amostras/quadro)", info.device_name, info.transport, ok.sample_rate, ok.frame_samples);
+    let cap_video = hello.flags & hello_flags::CAP_VIDEO != 0;
+    log::info!(
+        "conectado a {} ({:?}, {} Hz, {} amostras/quadro, câmera: {})",
+        info.device_name,
+        info.transport,
+        ok.sample_rate,
+        ok.frame_samples,
+        if cap_video { "sim" } else { "não" }
+    );
     let _ = events.send(SessionEvent::Connected(info));
+    media.clock.reset();
+    media.on_connected(
+        ConnKeys {
+            session_id: ok.session_id,
+            mac_v: auth::video_mac(&pin, &hello.nonce, &nonce_c, ok.session_id),
+            video_addr: media.video_addr.unwrap_or_else(|| SocketAddr::new(p.addr.ip(), VIDEO_PORT)),
+        },
+        cap_video,
+    );
 
     // 4) UDP (Wi-Fi): o PC envia "punch" ao celular; o celular responde com o áudio para
     //    a origem do punch. Para o firewall é tráfego de resposta — sem regra de entrada.
@@ -313,9 +616,21 @@ fn run(
     let mut last_ping: Option<Instant> = None;
     let mut last_rx = Instant::now();
     let mut last_packets = net.packets.load(Relaxed);
+    let mut last_clock: Option<Instant> = None;
+    let mut clocks_sent = 0u32;
+    let mut burst_timeout = false;
     let result = loop {
         if stop.load(Relaxed) {
             break Ok(());
+        }
+        // troca de relógio só com celular novo (um antigo nunca recebe mensagens novas)
+        if cap_video {
+            let every = if clocks_sent < CLOCK_BURST { CLOCK_BURST_EVERY } else { CLOCK_EVERY };
+            if last_clock.is_none_or(|t| t.elapsed() >= every) {
+                last_clock = Some(Instant::now());
+                clocks_sent = clocks_sent.saturating_add(1);
+                send_ctrl(writer, &Message::Clock(clock::now_us()));
+            }
         }
         if last_ping.is_none_or(|t| t.elapsed() >= PING_EVERY) {
             last_ping = Some(Instant::now());
@@ -334,7 +649,15 @@ fn run(
         if last_rx.elapsed() > IDLE_TIMEOUT {
             break Err(RunError::Other("O celular parou de responder (Wi-Fi caiu ou app foi fechado)".into()));
         }
-        match poll_frame(&mut tcp, &mut frames, Instant::now() + POLL_EVERY, stop) {
+        // durante a rajada de relógio, acorda a tempo do próximo CLOCK (o prazo de leitura do
+        // socket também, senão cada leitura espera POLL_EVERY inteiro)
+        let in_burst = cap_video && clocks_sent < CLOCK_BURST;
+        if in_burst != burst_timeout {
+            burst_timeout = in_burst;
+            tcp.set_read_timeout(Some(if in_burst { CLOCK_BURST_EVERY } else { POLL_EVERY })).ok();
+        }
+        let poll = if in_burst { CLOCK_BURST_EVERY } else { POLL_EVERY };
+        match poll_frame(&mut tcp, &mut frames, Instant::now() + poll, stop) {
             Ok(None) => continue,
             Ok(Some(frame)) => {
                 last_rx = Instant::now();
@@ -363,6 +686,11 @@ fn run(
                         break Err(RunError::Fatal("O celular não conseguiu abrir o microfone. Veja a mensagem no app do celular.".into()))
                     }
                     Message::Bye(_) => break Err(RunError::Other("O celular encerrou a transmissão".into())),
+                    Message::ClockReply { t_pc, t_cel } => {
+                        media.clock.add_sample(t_pc, t_cel, clock::now_us());
+                    }
+                    Message::MediaCaps(c) if cap_video => media.on_caps(c),
+                    Message::VideoStatus(v) if cap_video => media.on_status(v),
                     _ => {}
                 }
             }

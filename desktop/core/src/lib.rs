@@ -7,13 +7,20 @@
 //! * [`output`] — saídas de áudio (microfone virtual + retorno).
 //! * [`discovery`] — descoberta automática na rede local.
 //! * [`adb`] — transporte por cabo USB.
+//! * [`video`] — canal de vídeo da câmera (H.264 → quadros), [`yuv`] — conversões de cor.
+//! * [`clock`] — sincronia de relógio com o celular, [`avsync`] — números de latência A/V.
 
 pub mod adb;
 pub mod auth;
+pub mod avsync;
+pub mod clock;
 pub mod discovery;
 pub mod dsp;
 pub mod output;
 pub mod playout;
+pub mod probe;
 pub mod protocol;
 pub mod session;
 pub mod sim;
+pub mod video;
+pub mod yuv;

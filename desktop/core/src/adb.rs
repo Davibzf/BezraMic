@@ -1,5 +1,6 @@
-//! Conexão por cabo USB via ADB (`adb forward`): o PC abre a porta local 48650 e o ADB a
-//! encaminha, pelo cabo, para o servidor do app no celular. Latência de cabo, imune a Wi-Fi.
+//! Conexão por cabo USB via ADB (`adb forward`): o PC abre a porta local 48650 (e 48652 para o
+//! vídeo) e o ADB as encaminha, pelo cabo, para o servidor do app no celular. Latência de cabo,
+//! imune a Wi-Fi.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -95,6 +96,27 @@ impl Adb {
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
         }
+    }
+
+    /// Túneis da sessão inteira: controle/áudio (48650) e vídeo (48652). Se só o do vídeo
+    /// falhar, devolve `Ok(false)` — o áudio funciona e a câmera fica indisponível pelo cabo.
+    pub fn forward_media(&self, serial: &str) -> Result<bool, String> {
+        use crate::protocol::{TCP_PORT, VIDEO_PORT};
+        self.forward(serial, TCP_PORT, TCP_PORT)?;
+        match self.forward(serial, VIDEO_PORT, VIDEO_PORT) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                log::warn!("adb: túnel de vídeo falhou: {e}");
+                Ok(false)
+            }
+        }
+    }
+
+    /// Remove os túneis criados por [`Adb::forward_media`].
+    pub fn remove_media_forwards(&self, serial: &str) {
+        use crate::protocol::{TCP_PORT, VIDEO_PORT};
+        self.remove_forward(serial, TCP_PORT);
+        self.remove_forward(serial, VIDEO_PORT);
     }
 
     pub fn remove_forward(&self, serial: &str, local: u16) {
@@ -210,6 +232,35 @@ mod tests {
             assert!(!valid_serial(bad), "{bad:?}");
         }
         assert!(!valid_serial(&"a".repeat(129)));
+    }
+
+    /// O ADB recebe exatamente `-s SERIAL forward tcp:P tcp:P` para as duas portas (a mesma
+    /// validação de série vale para o túnel de vídeo).
+    #[cfg(unix)]
+    #[test]
+    fn forward_media_uses_both_ports() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bzmic-adb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let exe = dir.join("adb");
+        std::fs::write(&exe, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let adb = Adb { exe };
+        assert_eq!(adb.forward_media("R5CT1234ABC"), Ok(true));
+        adb.remove_media_forwards("R5CT1234ABC");
+        assert!(adb.forward_media("-H").is_err());
+        let got = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            got.lines().collect::<Vec<_>>(),
+            [
+                "-s R5CT1234ABC forward tcp:48650 tcp:48650",
+                "-s R5CT1234ABC forward tcp:48652 tcp:48652",
+                "-s R5CT1234ABC forward --remove tcp:48650",
+                "-s R5CT1234ABC forward --remove tcp:48652",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
