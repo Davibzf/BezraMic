@@ -139,6 +139,8 @@ pub struct Snapshot {
     pub version: String,
     pub pc_name: String,
     pub linux_virtual_mic: bool,
+    /// Windows: instalação do microfone virtual em andamento.
+    pub vmic_installing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +175,13 @@ struct Inner {
     auto_mode: bool,
     reconnect_at: Option<Instant>,
     attempts: u32,
+    /// Quando a sessão atual ficou "conectada" (para detectar conexões que caem logo).
+    connected_since: Option<Instant>,
+    /// Quedas seguidas logo após conectar.
+    flaps: u32,
+    /// Motivo da última queda (mostrado enquanto reconecta).
+    last_reason: Option<String>,
+    vmic_installing: bool,
     outputs: Vec<String>,
     usb: UsbView,
     last_net: (Instant, u64),
@@ -291,6 +300,10 @@ impl Engine {
                 auto_mode,
                 reconnect_at: None,
                 attempts: 0,
+                connected_since: None,
+                flaps: 0,
+                last_reason: None,
+                vmic_installing: false,
                 outputs,
                 usb: UsbView::default(),
                 last_net: (Instant::now(), 0),
@@ -478,6 +491,8 @@ impl Engine {
             let mut g = self.inner.lock();
             if user {
                 g.attempts = 0;
+                g.flaps = 0;
+                g.last_reason = None;
                 g.auto_mode = true;
             }
             g.reconnect_at = None;
@@ -506,6 +521,7 @@ impl Engine {
                 TargetKind::Usb(s) => format!("USB · {s}"),
             }),
             device_name: g.conn.device_name.clone().filter(|_| attempt > 0),
+            message: g.last_reason.clone().filter(|_| attempt > 0),
             attempt,
             ..Default::default()
         };
@@ -565,6 +581,39 @@ impl Engine {
         self.inner.lock().usb = view.clone();
         self.schedule_emit();
         view
+    }
+
+    /// Windows: baixa e instala o VB-CABLE (bloqueia até terminar; chame fora da thread da UI).
+    pub fn install_windows_virtual_mic(&self) -> Result<&'static str, String> {
+        {
+            let mut g = self.inner.lock();
+            if g.vmic_installing {
+                return Err("A instalação já está em andamento.".into());
+            }
+            g.vmic_installing = true;
+        }
+        self.schedule_emit();
+        let script = self
+            .resource_dir
+            .as_ref()
+            .map(|r| r.join("resources").join("windows").join("install-virtual-mic.ps1"))
+            .filter(|p| p.exists())
+            .or_else(|| self.resource_dir.as_ref().map(|r| r.join("windows").join("install-virtual-mic.ps1")))
+            .unwrap_or_default();
+        let res = crate::vmic::install(&script);
+        // o dispositivo novo aparece na lista: escolhe o cabo sozinho
+        let outs = output::output_device_names();
+        {
+            let mut g = self.inner.lock();
+            g.vmic_installing = false;
+            g.outputs = outs;
+            if res.is_ok() && !g.settings.output_device.as_deref().map(output::is_virtual_cable).unwrap_or(false) {
+                g.settings.output_device = None; // apply_outputs escolhe o cabo
+            }
+        }
+        self.apply_outputs();
+        self.schedule_emit();
+        res
     }
 
     pub fn create_linux_virtual_mic(&self) -> Result<(), String> {
@@ -638,6 +687,7 @@ impl Engine {
             version: env!("CARGO_PKG_VERSION").into(),
             pc_name: self.pc_name.clone(),
             linux_virtual_mic: linux_vm,
+            vmic_installing: g.vmic_installing,
         }
     }
 
@@ -708,6 +758,7 @@ impl Engine {
             SessionEvent::Connected(info) => {
                 let target = g.target.clone();
                 g.attempts = 0;
+                g.connected_since = Some(Instant::now());
                 g.conn = ConnView {
                     status: "connected".into(),
                     device_name: Some(info.device_name.clone()),
@@ -755,15 +806,34 @@ impl Engine {
                 g.auto_mode = false;
                 g.conn = ConnView { status: "error".into(), message: Some(msg), ..Default::default() };
             }
-            SessionEvent::Disconnected { reason, by_user } => {
+            SessionEvent::Disconnected { reason, by_user, fatal } => {
                 g.session = None;
                 g.phone = None;
                 let was_connected = g.connected_info.take().is_some();
+                // conexão que cai em poucos segundos, várias vezes seguidas, não vai se resolver
+                // reconectando: para e mostra o motivo, em vez de ficar num laço infinito
+                let short = g.connected_since.take().map(|t| t.elapsed() < Duration::from_secs(10)).unwrap_or(false);
+                if was_connected {
+                    g.flaps = if short { g.flaps + 1 } else { 0 };
+                }
+                log::warn!("desconectado: {reason} (usuário: {by_user}, fatal: {fatal}, quedas seguidas: {})", g.flaps);
+                g.last_reason = Some(reason.clone());
                 if by_user || g.target.is_none() {
                     g.conn = ConnView { status: "idle".into(), ..Default::default() };
+                } else if fatal || g.flaps >= 3 {
+                    let msg = if fatal || g.flaps < 3 {
+                        reason
+                    } else {
+                        format!("{reason}. A conexão caiu {} vezes seguidas, então parei de tentar.", g.flaps)
+                    };
+                    g.flaps = 0;
+                    g.target = None;
+                    g.auto_mode = false; // não reconectar sozinho até o usuário pedir
+                    g.reconnect_at = None;
+                    g.conn = ConnView { status: "error".into(), message: Some(msg), ..Default::default() };
                 } else if g.settings.auto_reconnect && (was_connected || g.attempts > 0) {
                     g.attempts += 1;
-                    let delay = Duration::from_millis((500 * g.attempts as u64).min(4000));
+                    let delay = Duration::from_millis((500 * g.attempts as u64).min(4000) + 700 * g.flaps as u64);
                     g.reconnect_at = Some(Instant::now() + delay);
                     let name = g.conn.device_name.clone();
                     g.conn = ConnView {

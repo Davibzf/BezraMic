@@ -41,9 +41,18 @@ function icon(id) {
   return s;
 }
 function toast(msg, kind = "") {
+  const box = $("#toasts");
+  // mesma mensagem já na tela: só renova o tempo, sem empilhar
+  const same = $$(":scope > .toast", box).find((t) => t.dataset.msg === msg && !t.classList.contains("out"));
+  if (same) { clearTimeout(same._timer); same._timer = arm(same); return; }
   const t = el("div", { class: "toast " + kind }, el("i"), el("span", { text: msg }));
-  $("#toasts").append(t);
-  setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 300); }, kind === "err" ? 5200 : 3200);
+  t.dataset.msg = msg;
+  box.append(t);
+  // no máximo 3 avisos de uma vez
+  const live = $$(":scope > .toast:not(.out)", box);
+  live.slice(0, Math.max(0, live.length - 3)).forEach((o) => { o.classList.add("out"); setTimeout(() => o.remove(), 300); });
+  t._timer = arm(t);
+  function arm(n) { return setTimeout(() => { n.classList.add("out"); setTimeout(() => n.remove(), 300); }, kind === "err" ? 6500 : 3200); }
 }
 function errText(e) { return typeof e === "string" ? e : (e && e.message) || String(e); }
 function shortName(n) { return (n || "").replace(/\s*\(VB-Audio Virtual Cable\)/i, "").replace(/^Speakers? \((.*)\)$/i, "$1"); }
@@ -302,10 +311,24 @@ function renderOutput() {
       action.replaceChildren("Baixar BlackHole", el("span", { class: "ext", text: "↗" }));
       action.onclick = () => api.invoke("open_link", { which: "blackhole" });
     } else {
-      $("#cable-title").textContent = "Falta o driver de microfone virtual";
-      $("#cable-text").replaceChildren("Para o Windows enxergar o celular como microfone, instale o ", el("b", { text: "VB-CABLE" }), " (gratuito, 1 minuto) e reabra o Bezra Mic.");
-      action.replaceChildren("Baixar VB-CABLE", el("span", { class: "ext", text: "↗" }));
-      action.onclick = () => api.invoke("open_link", { which: "vbcable" });
+      $("#cable-title").textContent = S.vmicInstalling ? "Instalando o microfone virtual…" : "Ative o microfone virtual";
+      $("#cable-text").replaceChildren(
+        ...(S.vmicInstalling
+          ? ["Confirme as janelas do Windows (permissão e driver de áudio). Leva menos de um minuto."]
+          : ["Um clique instala o driver gratuito ", el("b", { text: "VB-CABLE" }), " e o Windows passa a enxergar o celular como microfone."]),
+      );
+      action.disabled = !!S.vmicInstalling;
+      action.replaceChildren(S.vmicInstalling ? "Instalando…" : "Instalar agora");
+      action.onclick = async () => {
+        action.disabled = true;
+        action.textContent = "Instalando…";
+        try { toast(await api.invoke("install_virtual_mic"), "ok"); }
+        catch (e) { toast(errText(e), "err"); }
+        finally {
+          action.disabled = false;
+          try { S = await api.invoke("get_state"); render(); } catch (_) {}
+        }
+      };
     }
   } else if (!isVirtual) {
     show = true;
@@ -511,6 +534,7 @@ function setupUi() {
   $("#settings-close").addEventListener("click", () => $("#settings-modal").classList.add("hidden"));
   $$(".modal").forEach((m) => m.addEventListener("mousedown", (e) => { if (e.target === m) m.classList.add("hidden"); }));
   $("#btn-site").addEventListener("click", () => api.invoke("open_link", { which: "bezratech" }));
+  $("#btn-logs").addEventListener("click", () => api.invoke("open_logs").catch((e) => toast(errText(e), "err")));
   $("#btn-quit").addEventListener("click", () => api.invoke("quit_app"));
   $("#btn-min").addEventListener("click", () => api.minimize());
   $("#btn-close").addEventListener("click", () => api.invoke("hide_window"));
@@ -585,6 +609,12 @@ function createDemoBackend() {
         case "set_pref": st[a.key] = a.value; break;
         case "disconnect": st.conn = { status: "idle", attempt: 0 }; break;
         case "set_output": st.outputDevice = a.name; break;
+        case "install_virtual_mic":
+          await new Promise((r) => setTimeout(r, 1500));
+          st.virtualCable = "CABLE Input (VB-Audio Virtual Cable)"; st.outputDevice = st.virtualCable;
+          st.outputs = [...(st.outputs || []), st.virtualCable];
+          return "Microfone virtual instalado! Nos seus apps, escolha “CABLE Output” como microfone.";
+        case "open_logs": break;
         case "connect_wifi":
           if (!a.pin && !st.saved.find((d) => d.id === a.deviceId)) throw "PIN_REQUIRED";
           st.conn = { status: "connected", deviceName: "Moto G84", deviceId: "b2", transport: "wifi", address: a.address, sampleRate: 48000, redundancy: true, attempt: 0 };

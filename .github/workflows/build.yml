@@ -129,6 +129,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
+      - name: Script do microfone virtual (sintaxe)
+        shell: pwsh
+        run: |
+          $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/desktop/src-tauri/resources/windows/install-virtual-mic.ps1", [ref]$null, [ref]$errs) | Out-Null
+          if ($errs) { $errs | ForEach-Object { Write-Output "::error::$($_.ToString())" }; exit 1 }
+          powershell.exe -NoProfile -Command "`$e=`$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$PWD\desktop\src-tauri\resources\windows\install-virtual-mic.ps1',[ref]`$null,[ref]`$e); if (`$e) { exit 1 }"
       - name: ADB oficial (conexão por cabo USB)
         shell: pwsh
         run: |

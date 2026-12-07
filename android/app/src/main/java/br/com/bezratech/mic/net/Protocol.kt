@@ -45,6 +45,11 @@ object Protocol {
     const val FLAG_HAS_PREV = 2
     const val FLAG_PREV_SILENT = 4
 
+    // motivo no BYE (celular → PC)
+    const val BYE_NORMAL = 0
+    const val BYE_STOPPED = 1
+    const val BYE_MIC_ERROR = 2
+
     const val FAIL_BAD_PIN = 1
     const val FAIL_LOCKED = 2
     const val FAIL_BUSY = 3

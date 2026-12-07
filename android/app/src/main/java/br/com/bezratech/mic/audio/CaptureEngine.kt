@@ -73,45 +73,70 @@ class CaptureEngine(
         }
     }
 
+    /**
+     * Abre e inicia o microfone. Tenta a fonte escolhida e, se o aparelho recusar (alguns Samsung,
+     * Xiaomi etc. não aceitam certas fontes a 48 kHz), cai para as outras fontes comuns.
+     */
     @SuppressLint("MissingPermission")
-    private fun loop(startSeq: Int) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        val n = Protocol.FRAME_SAMPLES
+    private fun openRecorder(): AudioRecord? {
         val minBuf = AudioRecord.getMinBufferSize(Protocol.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // buffer interno pequeno (baixa latência), mas com folga para a thread nunca perder dados
         val bufBytes = max(minBuf, Protocol.FRAME_BYTES * 4)
-        val rec = try {
-            AudioRecord.Builder()
-                .setAudioSource(sourceFor(settings.source))
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(Protocol.SAMPLE_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .build()
-                )
-                .setBufferSizeInBytes(bufBytes)
-                .build()
-        } catch (e: Exception) {
-            running = false
-            onError("Não foi possível abrir o microfone: ${e.message}")
-            return
+        val candidates = linkedSetOf(
+            sourceFor(settings.source),
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.DEFAULT,
+            MediaRecorder.AudioSource.CAMCORDER,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+        )
+        for (src in candidates) {
+            val rec = try {
+                AudioRecord.Builder()
+                    .setAudioSource(src)
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(Protocol.SAMPLE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(bufBytes)
+                    .build()
+            } catch (e: Exception) {
+                lastError = e.message ?: e.javaClass.simpleName
+                Log.w("BezraMic", "fonte $src recusada: $lastError")
+                continue
+            }
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                lastError = "o aparelho recusou a fonte $src"
+                rec.release()
+                continue
+            }
+            try {
+                rec.startRecording()
+            } catch (e: Exception) {
+                lastError = e.message ?: e.javaClass.simpleName
+                rec.release()
+                continue
+            }
+            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                lastError = "o microfone está em uso por outro app"
+                runCatching { rec.stop() }
+                rec.release()
+                continue
+            }
+            if (src != candidates.first()) Log.i("BezraMic", "usando a fonte $src no lugar de ${candidates.first()}")
+            return rec
         }
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec.release()
-            running = false
-            onError("O microfone está em uso por outro app.")
-            return
-        }
-        var ns: NoiseSuppressor? = null
-        var agc: AutomaticGainControl? = null
-        if (settings.noiseSuppression && NoiseSuppressor.isAvailable()) {
-            ns = runCatching { NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
-        }
-        if (settings.autoGain && AutomaticGainControl.isAvailable()) {
-            agc = runCatching { AutomaticGainControl.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
-        }
+        return null
+    }
 
+    private var lastError = ""
+
+    private fun loop(startSeq: Int) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        val n = Protocol.FRAME_SAMPLES
         val shorts = ShortArray(n)
         val bytes = ByteArray(Protocol.FRAME_BYTES)
         val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
@@ -119,63 +144,97 @@ class CaptureEngine(
         var levelAcc = 0f
         var levelFrames = 0
         var smooth = 0f
+        var failures = 0
 
         try {
-            rec.startRecording()
+            // Laço externo: se o microfone cair no meio (ligação, outro app, servidor de áudio
+            // reiniciado), reabre sozinho em vez de derrubar a conexão com o PC.
             while (running) {
-                var got = 0
-                while (got < n && running) {
-                    val r = rec.read(shorts, got, n - got, AudioRecord.READ_BLOCKING)
-                    if (r < 0) throw IllegalStateException("AudioRecord.read = $r")
-                    got += r
-                }
-                if (!running) break
-
-                // ganho em ponto fixo (Q12) com saturação + pico do quadro
-                val g = gain
-                var peak = 0
-                if (g == 1f) {
-                    for (i in 0 until n) {
-                        val a = abs(shorts[i].toInt())
-                        if (a > peak) peak = a
+                val rec = openRecorder()
+                if (rec == null) {
+                    if (++failures >= 6) {
+                        onError("Não foi possível abrir o microfone: $lastError")
+                        return
                     }
-                } else {
-                    val q = (g * 4096f).toInt()
-                    for (i in 0 until n) {
-                        var v = (shorts[i] * q) shr 12
-                        if (v > 32767) v = 32767 else if (v < -32768) v = -32768
-                        shorts[i] = v.toShort()
-                        val a = abs(v)
-                        if (a > peak) peak = a
+                    // enquanto tenta de novo, manda silêncio: o PC continua conectado
+                    val until = System.currentTimeMillis() + 500
+                    while (running && System.currentTimeMillis() < until) {
+                        sink.onFrame(seq++, null); nextSeq = seq
+                        Thread.sleep(10)
                     }
+                    continue
                 }
-
-                if (muted) {
-                    sink.onFrame(seq, null)
-                } else {
-                    bb.clear()
-                    bb.put(shorts)
-                    sink.onFrame(seq, bytes)
+                var ns: NoiseSuppressor? = null
+                var agc: AutomaticGainControl? = null
+                if (settings.noiseSuppression && NoiseSuppressor.isAvailable()) {
+                    ns = runCatching { NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
                 }
-                seq++
-                nextSeq = seq
+                if (settings.autoGain && AutomaticGainControl.isAvailable()) {
+                    agc = runCatching { AutomaticGainControl.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
+                }
+                try {
+                    while (running) {
+                        var got = 0
+                        while (got < n && running) {
+                            val r = rec.read(shorts, got, n - got, AudioRecord.READ_BLOCKING)
+                            if (r < 0) throw IllegalStateException("AudioRecord.read = $r")
+                            got += r
+                        }
+                        if (!running) break
+                        failures = 0
 
-                levelAcc = max(levelAcc, if (muted) 0f else peak / 32768f)
-                if (++levelFrames >= 3) {
-                    smooth = if (levelAcc > smooth) levelAcc else smooth * 0.82f + levelAcc * 0.18f
-                    onLevel(smooth)
-                    levelAcc = 0f
-                    levelFrames = 0
+                        // ganho em ponto fixo (Q12) com saturação + pico do quadro
+                        val g = gain
+                        var peak = 0
+                        if (g == 1f) {
+                            for (i in 0 until n) {
+                                val a = abs(shorts[i].toInt())
+                                if (a > peak) peak = a
+                            }
+                        } else {
+                            val q = (g * 4096f).toInt()
+                            for (i in 0 until n) {
+                                var v = (shorts[i] * q) shr 12
+                                if (v > 32767) v = 32767 else if (v < -32768) v = -32768
+                                shorts[i] = v.toShort()
+                                val a = abs(v)
+                                if (a > peak) peak = a
+                            }
+                        }
+
+                        if (muted) {
+                            sink.onFrame(seq, null)
+                        } else {
+                            bb.clear()
+                            bb.put(shorts)
+                            sink.onFrame(seq, bytes)
+                        }
+                        seq++
+                        nextSeq = seq
+
+                        levelAcc = max(levelAcc, if (muted) 0f else peak / 32768f)
+                        if (++levelFrames >= 3) {
+                            smooth = if (levelAcc > smooth) levelAcc else smooth * 0.82f + levelAcc * 0.18f
+                            onLevel(smooth)
+                            levelAcc = 0f
+                            levelFrames = 0
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w("BezraMic", "captura caiu, reabrindo", e)
+                    lastError = e.message ?: e.javaClass.simpleName
+                    failures++
+                } finally {
+                    runCatching { rec.stop() }
+                    ns?.release()
+                    agc?.release()
+                    rec.release()
                 }
             }
         } catch (e: Exception) {
             Log.e("BezraMic", "captura", e)
             if (running) onError("A captura do microfone parou: ${e.message}")
         } finally {
-            runCatching { rec.stop() }
-            ns?.release()
-            agc?.release()
-            rec.release()
             onLevel(0f)
             running = false
         }

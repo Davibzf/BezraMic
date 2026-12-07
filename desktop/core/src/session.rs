@@ -20,7 +20,7 @@ use crate::protocol::*;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_EVERY: Duration = Duration::from_millis(1000);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 const PUNCH_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
@@ -48,7 +48,8 @@ pub enum SessionEvent {
     Connected(SessionInfo),
     AuthFailed { reason: FailReason, retry_after_ms: u32 },
     PhoneState(PhoneState),
-    Disconnected { reason: String, by_user: bool },
+    /// `fatal`: não adianta reconectar sozinho (ex.: microfone do celular falhou).
+    Disconnected { reason: String, by_user: bool, fatal: bool },
 }
 
 #[derive(Default)]
@@ -81,13 +82,16 @@ impl Session {
                 let by_user = s2.load(Relaxed);
                 match res {
                     Ok(()) => {
-                        let _ = events.send(SessionEvent::Disconnected { reason: "Conexão encerrada".into(), by_user });
+                        let _ = events.send(SessionEvent::Disconnected { reason: "Conexão encerrada".into(), by_user, fatal: false });
                     }
                     Err(RunError::Auth(reason, retry_after_ms)) => {
                         let _ = events.send(SessionEvent::AuthFailed { reason, retry_after_ms });
                     }
                     Err(RunError::Other(reason)) => {
-                        let _ = events.send(SessionEvent::Disconnected { reason, by_user });
+                        let _ = events.send(SessionEvent::Disconnected { reason, by_user, fatal: false });
+                    }
+                    Err(RunError::Fatal(reason)) => {
+                        let _ = events.send(SessionEvent::Disconnected { reason, by_user, fatal: true });
                     }
                 }
             })
@@ -131,6 +135,7 @@ impl Drop for Session {
 enum RunError {
     Auth(FailReason, u32),
     Other(String),
+    Fatal(String),
 }
 
 impl From<ProtoError> for RunError {
@@ -243,6 +248,8 @@ fn run(
     let epoch = Instant::now();
     let mut last_ping = Instant::now() - PING_EVERY;
     let mut last_rx = Instant::now();
+    let mut last_packets = net.packets.load(Relaxed);
+    let mut frames = FrameReader::new();
     let result = loop {
         if stop.load(Relaxed) {
             break Ok(());
@@ -255,11 +262,18 @@ fn run(
                 }
             }
         }
+        // áudio chegando por UDP também prova que o celular está vivo
+        let pk = net.packets.load(Relaxed);
+        if pk != last_packets {
+            last_packets = pk;
+            last_rx = Instant::now();
+        }
         if last_rx.elapsed() > IDLE_TIMEOUT {
             break Err(RunError::Other("O celular parou de responder (Wi-Fi caiu ou app foi fechado)".into()));
         }
-        match read_frame(&mut tcp, &mut buf) {
-            Ok(frame) => {
+        match frames.poll(&mut tcp) {
+            Ok(None) => continue,
+            Ok(Some(frame)) => {
                 last_rx = Instant::now();
                 if frame[0] == msg::AUDIO {
                     // caminho quente via TCP (USB): sem cópia extra
@@ -276,11 +290,14 @@ fn run(
                     Message::State(s) => {
                         let _ = events.send(SessionEvent::PhoneState(s));
                     }
+                    Message::Bye(bye::STOPPED) => break Err(RunError::Other("A transmissão foi parada no celular".into())),
+                    Message::Bye(bye::MIC_ERROR) => {
+                        break Err(RunError::Fatal("O celular não conseguiu abrir o microfone. Veja a mensagem no app do celular.".into()))
+                    }
                     Message::Bye(_) => break Err(RunError::Other("O celular encerrou a transmissão".into())),
                     _ => {}
                 }
             }
-            Err(ProtoError::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
             Err(e) => {
                 if stop.load(Relaxed) {
                     break Ok(());

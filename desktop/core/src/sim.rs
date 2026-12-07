@@ -21,11 +21,13 @@ pub struct SimConfig {
     pub loss: f32,
     pub redundancy: bool,
     pub discovery: bool,
+    /// Simula falha no microfone: manda BYE(MIC_ERROR) depois desse tempo.
+    pub mic_error_after: Option<Duration>,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self { pin: "123456".into(), port: 0, name: "Celular simulado".into(), tone_hz: 440.0, loss: 0.0, redundancy: true, discovery: false }
+        Self { pin: "123456".into(), port: 0, name: "Celular simulado".into(), tone_hz: 440.0, loss: 0.0, redundancy: true, discovery: false, mic_error_after: None }
     }
 }
 
@@ -147,8 +149,13 @@ fn serve(
     let mut pkt = Vec::with_capacity(2048);
     let mut ub = [0u8; 64];
     let mut rng_state: u32 = 0x1234_5678;
+    let cfg_mic_error = cfg.mic_error_after;
     loop {
         if stop.load(Relaxed) {
+            return Ok(());
+        }
+        if cfg_mic_error.is_some_and(|d| start.elapsed() >= d) {
+            write_msg(&mut tcp, &Message::Bye(crate::protocol::bye::MIC_ERROR))?;
             return Ok(());
         }
         // controle

@@ -82,18 +82,20 @@ class MicServer(
 
     fun stop() {
         running = false
-        active?.close("O celular parou a transmissão")
+        active?.close("O celular parou a transmissão", Protocol.BYE_STOPPED)
         runCatching { server?.close() }
         runCatching { udp?.close() }
         runCatching { discovery?.close() }
-        threads.forEach { runCatching { it.join(300) } }
-        threads.clear()
+        val ts = synchronized(threads) { threads.toList().also { threads.clear() } }
+        ts.forEach { runCatching { it.join(300) } }
     }
 
-    private fun spawn(name: String, body: () -> Unit) {
-        threads += Thread({
+    private fun spawn(name: String, keep: Boolean = true, body: () -> Unit) {
+        val t = Thread({
             try { body() } catch (e: Exception) { if (running) Log.w("BezraMic", "$name: ${e.message}") }
-        }, name).apply { isDaemon = true; start() }
+        }, name).apply { isDaemon = true }
+        if (keep) synchronized(threads) { threads += t }
+        t.start()
     }
 
     // ------------------------------------------------------------- descoberta
@@ -136,7 +138,7 @@ class MicServer(
         val ss = server ?: return
         while (running) {
             val sock = try { ss.accept() } catch (e: SocketException) { break }
-            spawn("bzmic-client") { handle(sock) }
+            spawn("bzmic-client", keep = false) { handle(sock) }
         }
     }
 
@@ -322,10 +324,10 @@ class ClientSession(
         try { synchronized(writeLock) { out.write(bytes); out.flush() } } catch (_: Exception) { close(null) }
     }
 
-    fun close(reason: String?) {
+    fun close(reason: String?, code: Int = Protocol.BYE_NORMAL) {
         if (closed) return
         closeReason = reason
-        if (reason != null) runCatching { synchronized(writeLock) { out.write(Protocol.bye(0)); out.flush() } }
+        if (reason != null) runCatching { synchronized(writeLock) { out.write(Protocol.bye(code)); out.flush() } }
         closed = true
         runCatching { socket.close() }
     }

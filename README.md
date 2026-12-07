@@ -43,13 +43,13 @@ aparece em qualquer app (Discord, OBS, Meet, Zoom, WhatsApp Desktop, jogos…) c
 
 | Sistema | Driver | Como |
 |---|---|---|
-| Windows | **VB-CABLE** (gratuito) | O app detecta se falta e mostra o botão de download. Instale, reabra o Bezra Mic: ele seleciona o cabo sozinho. Nos apps, use **CABLE Output**. |
+| Windows | **VB-CABLE** (gratuito) | Instalado automaticamente: o instalador do Bezra Mic (e o botão *Instalar agora* no app) baixa o pacote oficial da VB-Audio, confere a assinatura digital e instala em modo silencioso. O Windows só pede para confirmar. Nos apps, use **CABLE Output**. |
 | Linux | PulseAudio / PipeWire | Botão **Criar microfone virtual** no app (cria o dispositivo *Bezra-Mic*). |
 | macOS | **BlackHole 2ch** (gratuito) | Instale e escolha *BlackHole 2ch* como saída no app e como microfone nos apps. |
 
-Por que um driver à parte? Criar um microfone no Windows exige um driver de kernel assinado digitalmente
-pela Microsoft. O VB-CABLE é o padrão de mercado, gratuito e assinado — e não pode ser redistribuído
-dentro do instalador sem licença, por isso o app leva até a página oficial.
+Por que um driver à parte? Criar um microfone no Windows exige um driver de kernel assinado digitalmente.
+O VB-CABLE é o padrão de mercado, gratuito e assinado. A licença não permite embuti-lo no instalador, então o
+Bezra Mic o baixa do site oficial na hora de instalar (`desktop/src-tauri/resources/windows/install-virtual-mic.ps1`).
 
 ## Qualidade e latência
 

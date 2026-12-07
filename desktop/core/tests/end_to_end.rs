@@ -129,3 +129,26 @@ fn mute_round_trip() {
         }
     }
 }
+
+/// O celular avisa que o microfone falhou: a sessão termina como "fatal" (o app não deve
+/// ficar reconectando em laço).
+#[test]
+fn mic_error_is_fatal() {
+    let phone = FakePhone::start(SimConfig { mic_error_after: Some(Duration::from_millis(400)), ..SimConfig::default() }).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let _s = Session::start(
+        ConnectParams { addr: phone.addr, pin: "123456".into(), transport: Transport::Udp, client_name: "x".into() },
+        playout(),
+        tx,
+    );
+    assert!(matches!(wait_connected(&rx), SessionEvent::Connected(_)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let SessionEvent::Disconnected { fatal, by_user, reason } = rx.recv_timeout(deadline - Instant::now()).expect("sem desconexão") {
+            assert!(fatal, "esperava fatal: {reason}");
+            assert!(!by_user);
+            assert!(reason.contains("microfone"), "{reason}");
+            break;
+        }
+    }
+}

@@ -107,7 +107,7 @@
             </div>
             <a class="btn btn-primary" data-asset="BezraMic-Windows-Setup.exe" href="#">Baixar instalador <small class="size" data-size="BezraMic-Windows-Setup.exe"></small></a>
             <a class="alt-link" data-asset="BezraMic-Windows.msi" href="#">Prefere .msi? Baixar pacote MSI</a>
-            <p class="req">Precisa também do <a href="https://vb-audio.com/Cable/" rel="noopener">VB-CABLE</a> (grátis), que cria o microfone virtual. O app avisa e leva até ele.</p>
+            <p class="req">O instalador já configura o microfone virtual (driver gratuito <a href="https://vb-audio.com/Cable/" rel="noopener">VB-CABLE</a>): é só confirmar as janelas do Windows.</p>
           </article>
 
           <article class="dl-card" data-os="android">
@@ -164,8 +164,8 @@
         <div class="panel" role="tabpanel" id="p-windows" aria-labelledby="t-windows">
           <ol class="steps">
             <li><b>Instale o Bezra Mic.</b> Abra o <span class="mono">BezraMic-Windows-Setup.exe</span>. Se o Windows mostrar “O Windows protegeu o computador”, clique em <i>Mais informações → Executar assim mesmo</i>. Isso acontece com todo app novo que ainda não tem certificado pago.</li>
-            <li><b>Instale o microfone virtual.</b> Baixe o <a href="https://vb-audio.com/Cable/" rel="noopener">VB-CABLE</a>, extraia o zip e execute <span class="mono">VBCABLE_Setup_x64.exe</span> como administrador → <i>Install Driver</i>. Reinicie o PC.</li>
-            <li><b>Abra o Bezra Mic.</b> Ele encontra o cabo sozinho e mostra <span class="ok">✓ CABLE Input</span>.</li>
+            <li><b>Confirme o microfone virtual.</b> No fim da instalação, o Windows pede permissão para instalar o driver de áudio gratuito (VB-CABLE). Clique em <i>Sim</i> e <i>Instalar</i>. Se pular essa etapa, o app oferece um botão <i>Instalar agora</i>.</li>
+            <li><b>Abra o Bezra Mic.</b> Ele escolhe o microfone virtual sozinho e mostra <span class="ok">✓ CABLE Input</span>.</li>
             <li><b>Nos seus apps</b> (Discord, OBS, Meet…), escolha <b>CABLE Output</b> como microfone.</li>
           </ol>
         </div>
@@ -268,8 +268,8 @@
         </div>
         <div class="faq">
           <details>
-            <summary>Por que preciso instalar o VB-CABLE?</summary>
-            <p>Para o Windows mostrar um “microfone” novo, é preciso um driver de áudio assinado pela Microsoft. O VB-CABLE é o padrão usado por streamers, é gratuito e seguro. A licença dele não permite incluí-lo no nosso instalador, então o Bezra Mic leva você até a página oficial.</p>
+            <summary>O que é o VB-CABLE que o instalador pede?</summary>
+            <p>Para o Windows mostrar um “microfone” novo, é preciso um driver de áudio com assinatura digital. O VB-CABLE é o padrão usado por streamers, gratuito e seguro. O Bezra Mic baixa o pacote oficial direto da VB-Audio, confere a assinatura e instala sozinho: você só confirma as janelas do Windows.</p>
           </details>
           <details>
             <summary>O celular não aparece na lista do PC.</summary>

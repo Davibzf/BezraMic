@@ -38,7 +38,7 @@ Quadro: `[u32 len][u8 tipo][payload]`, com `len = 1 + tamanho do payload`, máxi
 | 0x21 | PONG | cel → PC | `u64 t` (eco) → o PC calcula o RTT |
 | 0x30 | STATE | cel → PC | `u8 mudo`, `u8 bateria (0–100, 255 = ?)`, `u8 fonte` |
 | 0x31 | SET_MUTE | PC → cel | `u8 mudo` |
-| 0x3F | BYE | ambos | `u8 motivo` |
+| 0x3F | BYE | ambos | `u8 motivo` (do celular: 0 normal, 1 parado pelo usuário, 2 falha no microfone: o PC não reconecta sozinho) |
 
 ### Autenticação (PIN de 6 dígitos)
 

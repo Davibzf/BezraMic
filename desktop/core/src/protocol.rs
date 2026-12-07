@@ -34,6 +34,15 @@ pub mod msg {
     pub const BYE: u8 = 0x3F;
 }
 
+/// Motivo no BYE enviado pelo celular.
+pub mod bye {
+    pub const NORMAL: u8 = 0;
+    /// O usuário parou a transmissão no celular.
+    pub const STOPPED: u8 = 1;
+    /// O celular não conseguiu abrir o microfone.
+    pub const MIC_ERROR: u8 = 2;
+}
+
 pub mod audio_flags {
     /// Quadro principal é silêncio (sem payload).
     pub const SILENT: u8 = 1 << 0;
@@ -365,6 +374,62 @@ pub fn read_frame<'b, Rd: Read>(rd: &mut Rd, buf: &'b mut Vec<u8>) -> Result<&'b
     Ok(&buf[..len])
 }
 
+/// Leitor de quadros que tolera tempo esgotado no meio de um quadro.
+///
+/// `read_frame` usa `read_exact`: se o tempo de leitura expira com metade do quadro lido, os
+/// bytes já recebidos se perdem e o fluxo fica dessincronizado. Este leitor guarda o que já
+/// chegou e continua de onde parou na próxima chamada.
+#[derive(Default)]
+pub struct FrameReader {
+    buf: Vec<u8>,
+    have: usize,
+    want: usize,
+    done: bool,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        FrameReader { buf: vec![0; 4096], have: 0, want: 4, done: false }
+    }
+
+    /// `Ok(Some(quadro))` com um quadro completo (`[tipo][payload]`), `Ok(None)` se o tempo
+    /// de leitura expirou antes de completar um quadro.
+    pub fn poll<Rd: Read>(&mut self, rd: &mut Rd) -> Result<Option<&[u8]>, ProtoError> {
+        if self.done {
+            self.done = false;
+            self.have = 0;
+            self.want = 4;
+        }
+        loop {
+            if self.have == self.want {
+                if self.want == 4 {
+                    let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+                    if len == 0 {
+                        return Err(ProtoError::Malformed);
+                    }
+                    if len > MAX_FRAME {
+                        return Err(ProtoError::TooLarge(len));
+                    }
+                    self.want = 4 + len;
+                    if self.buf.len() < self.want {
+                        self.buf.resize(self.want, 0);
+                    }
+                    continue;
+                }
+                self.done = true;
+                return Ok(Some(&self.buf[4..self.want]));
+            }
+            match rd.read(&mut self.buf[self.have..self.want]) {
+                Ok(0) => return Err(ProtoError::Io(io::Error::from(io::ErrorKind::UnexpectedEof))),
+                Ok(n) => self.have += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(None),
+                Err(e) => return Err(ProtoError::Io(e)),
+            }
+        }
+    }
+}
+
 pub fn write_msg<Wr: Write>(wr: &mut Wr, m: &Message) -> io::Result<()> {
     wr.write_all(&m.encode())
 }
@@ -473,6 +538,55 @@ pub fn punch_packet(session_id: u32) -> [u8; 8] {
 
 pub fn device_id_hex(id: &[u8; DEVICE_ID_LEN]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod frame_reader_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// Entrega os bytes em pedaços e devolve "tempo esgotado" entre eles.
+    struct Choppy(VecDeque<Option<Vec<u8>>>);
+    impl Read for Choppy {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                None => Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                Some(None) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+                Some(Some(mut v)) => {
+                    let n = v.len().min(out.len());
+                    out[..n].copy_from_slice(&v[..n]);
+                    if n < v.len() {
+                        self.0.push_front(Some(v.split_off(n)));
+                    }
+                    Ok(n)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn survives_timeouts_mid_frame() {
+        let a = Message::Pong(0x1122334455667788).encode();
+        let b = Message::State(PhoneState { muted: true, battery: 50, source: 1 }).encode();
+        let mut all = a.clone();
+        all.extend_from_slice(&b);
+        // corta em pedaços de 3 bytes com "tempo esgotado" entre cada um
+        let mut q = VecDeque::new();
+        for c in all.chunks(3) {
+            q.push_back(Some(c.to_vec()));
+            q.push_back(None);
+        }
+        let mut rd = Choppy(q);
+        let mut fr = FrameReader::new();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            if let Some(f) = fr.poll(&mut rd).unwrap() {
+                got.push(Message::decode(f).unwrap());
+            }
+        }
+        assert_eq!(got[0], Message::Pong(0x1122334455667788));
+        assert_eq!(got[1], Message::State(PhoneState { muted: true, battery: 50, source: 1 }));
+    }
 }
 
 #[cfg(test)]

@@ -97,7 +97,7 @@ class MicService : Service(), MicServer.Listener {
             this, settings,
             sink = { seq, pcm -> session.sendAudio(seq, pcm) },
             onLevel = { MicState.setLevel(it) },
-            onError = { msg -> MicState.update { it.copy(error = msg) }; session.close("Falha no microfone") },
+            onError = { msg -> MicState.update { it.copy(error = msg) }; session.close("Falha no microfone", Protocol.BYE_MIC_ERROR) },
         )
         eng.muted = MicState.ui.value.muted
         capture = eng
@@ -122,8 +122,15 @@ class MicService : Service(), MicServer.Listener {
         capture = null
         session = null
         MicState.setLevel(0f)
+        val lasted = System.currentTimeMillis() - streamStart
         if (server != null) {
-            MicState.update { it.copy(phase = Phase.LISTENING, clientName = null, clientAddress = null, transport = null, streamedSeconds = 0) }
+            MicState.update {
+                it.copy(
+                    phase = Phase.LISTENING, clientName = null, clientAddress = null, transport = null, streamedSeconds = 0,
+                    // queda rápida não é normal: mostra o motivo para o usuário (e para o suporte)
+                    error = if (lasted < 10_000 && it.error == null) "Conexão caiu: $reason" else it.error,
+                )
+            }
             updateNotification()
         }
     }
@@ -169,7 +176,7 @@ class MicService : Service(), MicServer.Listener {
                 this, s,
                 sink = { q, pcm -> sess.sendAudio(q, pcm) },
                 onLevel = { MicState.setLevel(it) },
-                onError = { msg -> MicState.update { it.copy(error = msg) }; sess.close("Falha no microfone") },
+                onError = { msg -> MicState.update { it.copy(error = msg) }; sess.close("Falha no microfone", Protocol.BYE_MIC_ERROR) },
             )
             n.muted = MicState.ui.value.muted
             capture = n

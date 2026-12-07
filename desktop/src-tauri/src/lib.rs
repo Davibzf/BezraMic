@@ -1,5 +1,6 @@
 mod engine;
 mod settings;
+mod vmic;
 
 use std::sync::Arc;
 
@@ -76,6 +77,46 @@ fn create_virtual_mic(e: Eng) -> Result<(), String> {
     e.create_linux_virtual_mic()
 }
 
+#[tauri::command(async)]
+fn install_virtual_mic(e: Eng) -> Result<String, String> {
+    e.install_windows_virtual_mic().map(String::from)
+}
+
+#[tauri::command]
+fn open_logs() -> Result<(), String> {
+    let dir = log_dir().ok_or("pasta de logs indisponível")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    tauri_plugin_opener::open_path(&dir, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// `%LOCALAPPDATA%\br.com.bezratech.mic\logs` (Windows) ou `~/.local/share/br.com.bezratech.mic/logs`.
+fn log_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local").join("share")))?;
+    Some(base.join("br.com.bezratech.mic").join("logs"))
+}
+
+/// Log em arquivo (o app não tem console no Windows): ajuda a diagnosticar quedas.
+fn init_logging() {
+    let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,bezra_mic_core=info"));
+    b.format_timestamp_millis();
+    if let Some(dir) = log_dir() {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let path = dir.join("bezra-mic.log");
+            // mantém o arquivo pequeno: recomeça quando passa de 2 MB
+            let big = std::fs::metadata(&path).map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false);
+            let file = std::fs::OpenOptions::new().create(true).append(!big).write(true).truncate(big).open(&path);
+            if let Ok(f) = file {
+                b.target(env_logger::Target::Pipe(Box::new(f)));
+            }
+        }
+    }
+    b.init();
+    log::info!("Bezra Mic {} iniciado", env!("CARGO_PKG_VERSION"));
+}
+
 #[tauri::command]
 fn open_link(app: AppHandle, which: String) -> Result<(), String> {
     // somente destinos conhecidos — a interface não abre URLs arbitrárias
@@ -127,7 +168,7 @@ fn show_main(app: &AppHandle) {
 }
 
 pub fn run() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,bezra_mic_core=info")).init();
+    init_logging();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_main(app)))
@@ -222,6 +263,8 @@ pub fn run() {
             set_pref,
             forget_device,
             create_virtual_mic,
+            install_virtual_mic,
+            open_logs,
             open_link,
             hide_window,
             quit_app
