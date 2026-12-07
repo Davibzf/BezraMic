@@ -43,10 +43,11 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": [
-      "resources/adb/*",
-      "resources/windows/*"
-    ],
+    "resources": {
+      "resources/adb/*": "resources/adb",
+      "resources/windows/*": "resources/windows",
+      "../vcam/bin/*": "resources/vcam"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",

@@ -352,6 +352,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bezra-mic-vcam"
+version = "1.2.0"
+dependencies = [
+ "libc",
+ "libloading 0.8.9",
+ "log",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
