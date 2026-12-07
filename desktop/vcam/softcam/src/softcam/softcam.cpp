@@ -75,7 +75,7 @@ CFactoryTemplate g_Templates[] =
 int g_cTemplates = sizeof(g_Templates) / sizeof(g_Templates[0]);
 
 
-STDAPI DllRegisterServer()
+static HRESULT RegisterImpl()
 {
     HRESULT hr = AMovieDllRegisterServer2(TRUE);
     if (FAILED(hr))
@@ -115,7 +115,7 @@ STDAPI DllRegisterServer()
     return hr;
 }
 
-STDAPI DllUnregisterServer()
+static HRESULT UnregisterImpl()
 {
     HRESULT hr = AMovieDllRegisterServer2(FALSE);
     if (FAILED(hr))
@@ -148,21 +148,17 @@ STDAPI DllUnregisterServer()
     return hr;
 }
 
-// Bezra Cam: registro so para o usuario atual, sem permissao de administrador:
-//     regsvr32 /s /n /i:user bezra-cam-x64.dll      (registrar)
-//     regsvr32 /s /u /n /i:user bezra-cam-x64.dll   (remover)
-// Redireciona HKEY_CLASSES_ROOT para HKCU\Software\Classes durante o registro normal (o mesmo
-// truque do ATL). Apps comuns (nao elevados) do mesmo usuario enxergam a camera; apps rodando
-// como administrador ignoram registros COM por usuario.
-STDAPI DllInstall(BOOL bInstall, LPCWSTR pszCmdLine)
+// Bezra Cam: o registro sempre grava no escopo pedido, nunca no "HKCR mesclado".
+// Sem isto, um registro no computador (regsvr32 elevado) feito quando ja existe o registro do
+// usuario iria parar em HKCU (o Windows grava em HKCU as chaves de HKCR que ja existem la).
+//     regsvr32 /s bezra-cam-x64.dll                 -> HKLM\Software\Classes (administrador)
+//     regsvr32 /s /n /i:user bezra-cam-x64.dll      -> HKCU\Software\Classes (sem administrador)
+//     (com /u para remover)
+// Apps comuns enxergam os dois; apps rodando como administrador ignoram o registro do usuario.
+static HRESULT WithClassesRoot(HKEY root, bool install)
 {
-    const bool per_user = pszCmdLine && _wcsicmp(pszCmdLine, L"user") == 0;
-    if (!per_user)
-    {
-        return bInstall ? DllRegisterServer() : DllUnregisterServer();
-    }
     HKEY classes = nullptr;
-    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes", 0, nullptr, 0,
+    LONG rc = RegCreateKeyExW(root, L"Software\\Classes", 0, nullptr, 0,
                               KEY_ALL_ACCESS, nullptr, &classes, nullptr);
     if (rc != ERROR_SUCCESS)
     {
@@ -172,11 +168,27 @@ STDAPI DllInstall(BOOL bInstall, LPCWSTR pszCmdLine)
     HRESULT hr = HRESULT_FROM_WIN32(rc);
     if (rc == ERROR_SUCCESS)
     {
-        hr = bInstall ? DllRegisterServer() : DllUnregisterServer();
+        hr = install ? RegisterImpl() : UnregisterImpl();
         RegOverridePredefKey(HKEY_CLASSES_ROOT, nullptr);
     }
     RegCloseKey(classes);
     return hr;
+}
+
+STDAPI DllRegisterServer()
+{
+    return WithClassesRoot(HKEY_LOCAL_MACHINE, true);
+}
+
+STDAPI DllUnregisterServer()
+{
+    return WithClassesRoot(HKEY_LOCAL_MACHINE, false);
+}
+
+STDAPI DllInstall(BOOL bInstall, LPCWSTR pszCmdLine)
+{
+    const bool per_user = pszCmdLine && _wcsicmp(pszCmdLine, L"user") == 0;
+    return WithClassesRoot(per_user ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE, bInstall != FALSE);
 }
 
 extern "C" BOOL WINAPI DllEntryPoint(HINSTANCE, ULONG, LPVOID);
