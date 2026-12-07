@@ -1192,6 +1192,15 @@ impl Engine {
         let r = self.save_and_apply(|s| s.media_mode = mode.into());
         if mode == "audio" {
             self.stop_preview();
+        } else {
+            // primeira vez usando a câmera: a Bezra Cam já liga, para aparecer nos outros apps
+            let first = {
+                let g = self.inner.lock();
+                !g.settings.vcam_touched && !g.settings.vcam_enabled && vcam::probe().supported
+            };
+            if first {
+                let _ = self.set_vcam(true, None);
+            }
         }
         r
     }
@@ -1282,6 +1291,7 @@ impl Engine {
             let mut g = self.inner.lock();
             let changed = height.is_some_and(|h| h != g.settings.vcam_height);
             g.settings.vcam_enabled = enabled;
+            g.settings.vcam_touched = true;
             if let Some(h) = height {
                 g.settings.vcam_height = h;
             }

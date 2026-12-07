@@ -1035,7 +1035,7 @@ function createDemoBackend() {
       enabled: params.get("vcam") === "on", height: 720,
       probe: platform === "macos" ? { supported: false, ready: false, message: "" }
         : linux ? { supported: true, ready: params.get("vcam") === "on", device: "Bezra Cam (/dev/video10)", message: "Instale o v4l2loopback (pacote v4l2loopback-dkms) e crie a câmera com o comando abaixo.", command: 'sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="Bezra Cam" exclusive_caps=1' }
-        : { supported: true, ready: false, message: "A câmera virtual Bezra Cam para Windows chega em breve. Enquanto isso, use a prévia com a captura de janela do OBS." },
+        : { supported: true, ready: true, device: "Bezra Cam", message: "Bezra Cam registrada. Nos seus apps, escolha “Bezra Cam” como câmera." },
       state: params.get("vcam") === "on" ? { running: true, inUse: true, placeholder: vstate !== "streaming", width: 1280, height: 720 } : { running: false },
     },
   };
@@ -1113,9 +1113,9 @@ function createDemoBackend() {
           st.video.vcam.enabled = a.enabled;
           if (a.height) st.video.vcam.height = a.height;
           st.video.vcam.state = a.enabled && st.video.vcam.probe.ready ? { running: true, inUse: false, placeholder: st.video.state !== "streaming" }
-            : a.enabled ? { running: false, error: platform === "linux" ? "Nenhum dispositivo v4l2loopback encontrado." : "A câmera virtual Bezra Cam para Windows chega em breve." } : { running: false };
+            : a.enabled ? { running: false, error: platform === "linux" ? "Nenhum dispositivo v4l2loopback encontrado." : null } : { running: false };
           break;
-        case "install_vcam": throw "A câmera virtual Bezra Cam para Windows chega em breve.";
+        case "install_vcam": return "Bezra Cam instalada! Nos seus apps, escolha “Bezra Cam” como câmera.";
         case "refresh_cameras": case "request_keyframe": case "preview_start": case "preview_stop": return null;
         case "disconnect": st.conn = { status: "idle", attempt: 0 }; break;
         case "set_output": st.outputDevice = a.name; break;

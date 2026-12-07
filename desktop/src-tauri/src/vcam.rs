@@ -1,9 +1,8 @@
 //! Câmera virtual "Bezra Cam": entrega os quadros do celular a Zoom, Meet, Teams, OBS, Discord…
 //!
 //! * [`VirtualCam`] — o destino (um por sistema). Linux: v4l2loopback (escrita YUYV no
-//!   `/dev/videoN`). Windows: esboço "em breve" até o merge do crate `bezra-mic-vcam`
-//!   (DirectShow); o adaptador pronto está comentado no módulo `windows` (`LEAD: plug
-//!   bezra-mic-vcam`). macOS: indisponível (use a captura de janela do OBS).
+//!   `/dev/videoN`). Windows: crate `bezra-mic-vcam`
+//!   (DirectShow, módulo `windows`). macOS: indisponível (use a captura de janela do OBS).
 //! * [`Feeder`] — thread que pega o quadro mais novo do [`VideoHub`], aplica a sincronia com o
 //!   áudio ([`FrameDelayLine`]) e o espelho, e entrega ao destino num tamanho de saída fixo
 //!   (1280×720 ou 1920×1080, com tarjas quando a proporção muda). Sem vídeo, manda uma imagem
@@ -690,72 +689,53 @@ pub fn install() -> Result<String, String> {
 mod windows {
     use super::{VcamProbe, VirtualCam};
 
-    // LEAD: plug bezra-mic-vcam
-    // Depois do merge, adicionar `bezra-mic-vcam = { path = "../vcam" }` ao Cargo.toml, apagar os
-    // três esboços abaixo e descomentar este bloco (escrito contra a API do crate):
-    //
-    // use bezra_mic_core::yuv::VideoFrame;
-    // use bezra_mic_vcam::{registration, Frame, VirtualCamera, DLL_X64, DLL_X86};
-    //
-    // fn dll(name: &str) -> Option<std::path::PathBuf> {
-    //     let dir = super::resource_dir()?;
-    //     [dir.join("resources").join("vcam").join(name), dir.join("vcam").join(name)].into_iter().find(|p| p.exists())
-    // }
-    //
-    // struct DirectShow(VirtualCamera);
-    //
-    // impl VirtualCam for DirectShow {
-    //     fn send(&mut self, f: &VideoFrame, mirror: bool) -> Result<(), String> {
-    //         self.0.set_mirror(mirror);
-    //         let (y, u, v) = f.planes();
-    //         self.0
-    //             .send(&Frame::I420 { y, u, v, y_stride: f.y_stride, u_stride: f.uv_stride, v_stride: f.uv_stride, width: f.width, height: f.height, matrix: Default::default() })
-    //             .map_err(|e| e.to_string())
-    //     }
-    //     fn in_use(&mut self) -> bool {
-    //         self.0.is_connected()
-    //     }
-    //     fn device(&self) -> String {
-    //         super::FRIENDLY_NAME.into()
-    //     }
-    // }
-    //
-    // pub fn open(w: u32, h: u32, _fps: u32) -> Result<Box<dyn VirtualCam>, String> {
-    //     let path = dll(DLL_X64).ok_or("Arquivo da Bezra Cam não encontrado. Reinstale o Bezra Mic.")?;
-    //     VirtualCamera::start(&path, w, h, 0.0).map(|c| Box::new(DirectShow(c)) as Box<dyn VirtualCam>).map_err(|e| e.to_string())
-    // }
-    //
-    // pub fn probe() -> VcamProbe {
-    //     match registration::registered_dll() {
-    //         Some(p) => VcamProbe { supported: true, ready: true, device: Some(super::FRIENDLY_NAME.into()), message: format!("Bezra Cam registrada ({}).", p.display()), command: None },
-    //         None => VcamProbe { supported: true, ready: false, device: None, message: "A Bezra Cam não está registrada no Windows. Clique em Instalar para registrar (sem pedir administrador).".into(), command: None },
-    //     }
-    // }
-    //
-    // pub fn install() -> Result<String, String> {
-    //     let x64 = dll(DLL_X64).ok_or("Arquivo da Bezra Cam não encontrado. Reinstale o Bezra Mic.")?;
-    //     let x86 = dll(DLL_X86);
-    //     registration::register_user(&x64, x86.as_deref(), false).map_err(|e| e.to_string())?;
-    //     Ok("Bezra Cam instalada! Nos seus apps, escolha “Bezra Cam” como câmera.".into())
-    // }
+    // Câmera virtual DirectShow (crate bezra-mic-vcam, DLL instalada em resources/vcam).
 
-    pub fn open(_w: u32, _h: u32, _fps: u32) -> Result<Box<dyn VirtualCam>, String> {
-        Err("A câmera virtual Bezra Cam para Windows chega em breve.".into())
+    use bezra_mic_core::yuv::VideoFrame;
+    use bezra_mic_vcam::{registration, Frame, VirtualCamera, DLL_X64, DLL_X86};
+
+    fn dll(name: &str) -> Option<std::path::PathBuf> {
+        let dir = super::resource_dir()?;
+        [dir.join("resources").join("vcam").join(name), dir.join("vcam").join(name)].into_iter().find(|p| p.exists())
+    }
+
+    struct DirectShow(VirtualCamera);
+
+    impl VirtualCam for DirectShow {
+        fn send(&mut self, f: &VideoFrame, mirror: bool) -> Result<(), String> {
+            self.0.set_mirror(mirror);
+            let (y, u, v) = f.planes();
+            self.0
+                .send(&Frame::I420 { y, u, v, y_stride: f.y_stride, u_stride: f.uv_stride, v_stride: f.uv_stride, width: f.width, height: f.height, matrix: Default::default() })
+                .map_err(|e| e.to_string())
+        }
+        fn in_use(&mut self) -> bool {
+            self.0.is_connected()
+        }
+        fn device(&self) -> String {
+            super::FRIENDLY_NAME.into()
+        }
+    }
+
+    pub fn open(w: u32, h: u32, _fps: u32) -> Result<Box<dyn VirtualCam>, String> {
+        let path = dll(DLL_X64).ok_or("Arquivo da Bezra Cam não encontrado. Reinstale o Bezra Mic.")?;
+        VirtualCamera::start(&path, w, h, 0.0).map(|c| Box::new(DirectShow(c)) as Box<dyn VirtualCam>).map_err(|e| e.to_string())
     }
 
     pub fn probe() -> VcamProbe {
-        VcamProbe {
-            supported: true,
-            ready: false,
-            device: None,
-            message: "A câmera virtual Bezra Cam para Windows chega em breve. Enquanto isso, use a prévia com a captura de janela do OBS.".into(),
-            command: None,
+        match registration::registered_dll() {
+            Some(p) => VcamProbe { supported: true, ready: true, device: Some(super::FRIENDLY_NAME.into()), message: format!("Bezra Cam registrada ({}).", p.display()), command: None },
+            None => VcamProbe { supported: true, ready: false, device: None, message: "A Bezra Cam não está registrada no Windows. Clique em Instalar para registrar (sem pedir administrador).".into(), command: None },
         }
     }
 
     pub fn install() -> Result<String, String> {
-        Err("A câmera virtual Bezra Cam para Windows chega em breve.".into())
+        let x64 = dll(DLL_X64).ok_or("Arquivo da Bezra Cam não encontrado. Reinstale o Bezra Mic.")?;
+        let x86 = dll(DLL_X86);
+        registration::register_user(&x64, x86.as_deref(), false).map_err(|e| e.to_string())?;
+        Ok("Bezra Cam instalada! Nos seus apps, escolha “Bezra Cam” como câmera.".into())
     }
+
 }
 
 #[cfg(test)]

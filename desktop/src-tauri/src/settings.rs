@@ -54,6 +54,8 @@ pub struct Settings {
     pub av_sync: bool,
     /// Câmera virtual "Bezra Cam" ligada.
     pub vcam_enabled: bool,
+    /// O usuário já ligou/desligou a Bezra Cam alguma vez (senão ela liga sozinha ao usar a câmera).
+    pub vcam_touched: bool,
     /// Tamanho de saída da câmera virtual: 720 | 1080.
     pub vcam_height: u16,
     /// Números (fps, latência) sobre a prévia.
@@ -89,6 +91,7 @@ impl Default for Settings {
             torch: false,
             av_sync: false,
             vcam_enabled: false,
+            vcam_touched: false,
             vcam_height: 720,
             preview_overlay: true,
             preview_visible: true,
