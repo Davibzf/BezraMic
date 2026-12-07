@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import androidx.core.content.pm.PackageInfoCompat
 import br.com.bezratech.mic.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,18 +21,23 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Atualização pelo próprio app: confere a última versão publicada no GitHub, baixa o APK
  * e pede ao Android para instalar por cima (o usuário só confirma).
  *
- * Segurança: só HTTPS do GitHub, confere tamanho e SHA-256 (quando o GitHub informa) e
- * confere se o APK foi assinado com a mesma chave do app instalado antes de instalar.
+ * Segurança: só HTTPS do GitHub (inclusive nos redirecionamentos), exige e confere tamanho e
+ * SHA-256 informados pelo GitHub (de novo ao gravar na sessão do instalador, contra troca do
+ * arquivo entre a conferência e a instalação), exige o mesmo pacote com versionCode maior
+ * (sem downgrade) e a mesma chave de assinatura do app instalado.
  */
 object Updater {
     private const val API = "https://api.github.com/repos/Davibzf/BezraMic/releases/latest"
     const val PAGE = "https://github.com/Davibzf/BezraMic/releases/latest"
     private const val ASSET = "BezraMic-Android.apk"
+    /** Limite de sanidade: o APK tem poucos MB; um tamanho absurdo na API não enche o disco. */
+    private const val MAX_APK_BYTES = 200L * 1024 * 1024
 
     enum class Stage { IDLE, AVAILABLE, DOWNLOADING, NEEDS_PERMISSION, INSTALLING, NEEDS_REINSTALL, ERROR }
 
@@ -49,7 +55,7 @@ object Updater {
 
     @Volatile private var remote: Remote? = null
     @Volatile private var checkedAt = 0L
-    @Volatile private var busy = false
+    private val busy = AtomicBoolean(false)
 
     private fun set(f: (State) -> State) { _state.value = f(_state.value) }
 
@@ -65,7 +71,7 @@ object Updater {
     /** Confere em segundo plano (no máximo a cada 6 h, a não ser que `force`). */
     fun check(ctx: Context, force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (busy || (!force && now - checkedAt < 6 * 3600_000L)) return
+        if (busy.get() || (!force && now - checkedAt < 6 * 3600_000L)) return
         if (_state.value.stage in setOf(Stage.DOWNLOADING, Stage.INSTALLING)) return
         checkedAt = now
         val app = ctx.applicationContext
@@ -76,15 +82,21 @@ object Updater {
                     setRequestProperty("Accept", "application/vnd.github+json")
                     setRequestProperty("User-Agent", "BezraMic-Android/${BuildConfig.VERSION_NAME}")
                 }
-                val body = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                require(conn.responseCode == 200) { "HTTP ${conn.responseCode}" }
+                val body = conn.inputStream.use { readLimited(it, 2 * 1024 * 1024) }.toString(Charsets.UTF_8)
                 val j = JSONObject(body)
                 val tag = j.optString("tag_name")
-                if (j.optBoolean("draft") || j.optBoolean("prerelease") || !isNewer(tag, BuildConfig.VERSION_NAME)) return@Thread
+                if (j.optBoolean("draft") || j.optBoolean("prerelease") || !isNewer(tag, BuildConfig.VERSION_NAME)) {
+                    // já atualizado: apaga o APK baixado da versão anterior
+                    if (!busy.get()) apkFile(app).parentFile?.deleteRecursively()
+                    return@Thread
+                }
                 val assets = j.optJSONArray("assets") ?: return@Thread
                 for (i in 0 until assets.length()) {
                     val a = assets.getJSONObject(i)
                     if (a.optString("name") != ASSET) continue
                     val digest = a.optString("digest").takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:")
+                        ?.takeIf { d -> d.length == 64 && d.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } }
                     remote = Remote(tag.trimStart('v'), a.getString("browser_download_url"), a.getLong("size"), digest)
                     set { State(Stage.AVAILABLE, tag.trimStart('v')) }
                     // o Android reinicia o app quando o usuário dá a permissão de instalar:
@@ -100,33 +112,58 @@ object Updater {
         }, "bzmic-update-check").apply { isDaemon = true; start() }
     }
 
-    private fun allowedHost(url: URL) = url.protocol == "https" &&
+    internal fun allowedHost(url: URL) = url.protocol == "https" && url.userInfo == null &&
         (url.host == "github.com" || url.host.endsWith(".githubusercontent.com"))
+
+    private fun readLimited(input: java.io.InputStream, max: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            out.write(buf, 0, n)
+            require(out.size() <= max) { "resposta grande demais" }
+        }
+        return out.toByteArray()
+    }
+
+    internal fun sha256Hex(f: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        f.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n) }
+        }
+        return hex(md.digest())
+    }
+
+    private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
 
     private fun apkFile(ctx: Context) = File(ctx.cacheDir, "update/$ASSET")
 
     /** Botão "Atualizar": baixa (se preciso) e instala. */
     fun start(ctx: Context) {
         val r = remote ?: return
-        if (busy) return
+        if (!busy.compareAndSet(false, true)) return
         val app = ctx.applicationContext
-        busy = true
         set { it.copy(stage = Stage.DOWNLOADING, progress = 0f, message = null) }
         Thread({
             try {
+                val sha = requireNotNull(r.sha256) { "o GitHub não informou o SHA-256 do APK; baixe pela página de versões" }
+                require(r.size in 1..MAX_APK_BYTES) { "tamanho inesperado (${r.size} bytes)" }
                 val f = apkFile(app)
-                if (!(f.exists() && f.length() == r.size)) download(r, f)
-                proceed(app, f)
+                // arquivo de uma tentativa anterior só vale se o SHA-256 ainda conferir
+                if (!(f.exists() && f.length() == r.size && sha256Hex(f).equals(sha, ignoreCase = true))) download(r, sha, f)
+                proceed(app, f, sha)
             } catch (e: Exception) {
                 Log.w("BezraMic", "atualização", e)
-                set { it.copy(stage = Stage.ERROR, message = "Não consegui baixar: ${e.message}") }
+                set { it.copy(stage = Stage.ERROR, message = "Não consegui atualizar: ${e.message}") }
             } finally {
-                busy = false
+                busy.set(false)
             }
         }, "bzmic-update").apply { isDaemon = true; start() }
     }
 
-    private fun download(r: Remote, dest: File) {
+    private fun download(r: Remote, sha: String, dest: File) {
         var url = URL(r.url)
         var conn: HttpURLConnection
         var hops = 0
@@ -140,8 +177,10 @@ object Updater {
             }
             val code = conn.responseCode
             if (code in 300..399 && hops++ < 5) {
-                url = URL(url, conn.getHeaderField("Location"))
+                val location = conn.getHeaderField("Location")
                 conn.disconnect()
+                requireNotNull(location) { "redirecionamento sem destino" }
+                url = URL(url, location)
                 continue
             }
             require(code == 200) { "HTTP $code" }
@@ -152,27 +191,30 @@ object Updater {
         val md = MessageDigest.getInstance("SHA-256")
         var got = 0L
         var lastPct = -1
-        conn.inputStream.use { input ->
-            tmp.outputStream().use { out ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    out.write(buf, 0, n)
-                    md.update(buf, 0, n)
-                    got += n
-                    val pct = (got * 100 / r.size.coerceAtLeast(1)).toInt()
-                    if (pct != lastPct) { lastPct = pct; set { it.copy(progress = pct / 100f) } }
+        try {
+            conn.inputStream.use { input ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        got += n
+                        require(got <= r.size) { "o arquivo é maior que o anunciado" }
+                        out.write(buf, 0, n)
+                        md.update(buf, 0, n)
+                        val pct = (got * 100 / r.size.coerceAtLeast(1)).toInt()
+                        if (pct != lastPct) { lastPct = pct; set { it.copy(progress = pct / 100f) } }
+                    }
                 }
             }
+            require(got == r.size) { "download incompleto" }
+            require(hex(md.digest()).equals(sha, ignoreCase = true)) { "o arquivo não confere (SHA-256)" }
+            dest.delete()
+            require(tmp.renameTo(dest)) { "não consegui salvar o arquivo" }
+        } finally {
+            conn.disconnect()
+            tmp.delete()
         }
-        require(got == r.size) { "download incompleto" }
-        if (r.sha256 != null) {
-            val hex = md.digest().joinToString("") { "%02x".format(it) }
-            require(hex.equals(r.sha256, ignoreCase = true)) { "o arquivo não confere (SHA-256)" }
-        }
-        dest.delete()
-        require(tmp.renameTo(dest)) { "não consegui salvar o arquivo" }
     }
 
     @Suppress("DEPRECATION")
@@ -182,41 +224,48 @@ object Updater {
             val si = info.signingInfo ?: return emptySet()
             if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
         } else info.signatures
-        return sigs.orEmpty().map { s -> MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) } }.toSet()
+        return sigs.orEmpty().map { s -> hex(MessageDigest.getInstance("SHA-256").digest(s.toByteArray())) }.toSet()
     }
 
     @Suppress("DEPRECATION")
-    private fun proceed(ctx: Context, apk: File) {
+    private fun proceed(ctx: Context, apk: File, sha: String) {
         val pm = ctx.packageManager
         val flag = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
-        val mine = signatures(pm.getPackageInfo(ctx.packageName, flag))
-        val theirs = signatures(pm.getPackageArchiveInfo(apk.path, flag))
+        val installed = pm.getPackageInfo(ctx.packageName, flag)
+        val archive = pm.getPackageArchiveInfo(apk.path, flag)
+        // outro pacote, ou versão igual/mais antiga (downgrade para uma versão com falha conhecida): recusa
+        require(archive != null && archive.packageName == ctx.packageName) { "o arquivo baixado não é o Bezra Mic" }
+        require(PackageInfoCompat.getLongVersionCode(archive) > PackageInfoCompat.getLongVersionCode(installed)) {
+            "o arquivo baixado não é mais novo que a versão instalada"
+        }
+        val mine = signatures(installed)
+        val theirs = signatures(archive)
         if (theirs.isEmpty() || mine.intersect(theirs).isEmpty()) {
             // versões antigas foram assinadas com chaves temporárias: o Android não aceita por cima
             set { it.copy(stage = Stage.NEEDS_REINSTALL, message = null) }
             return
         }
-        if (Build.VERSION.SDK_INT >= 26 && !pm.canRequestPackageInstalls()) {
+        if (!pm.canRequestPackageInstalls()) {
             set { it.copy(stage = Stage.NEEDS_PERMISSION) }
             return
         }
-        install(ctx, apk)
+        install(ctx, apk, sha)
     }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("update", Context.MODE_PRIVATE)
     private fun resumePending(ctx: Context) = prefs(ctx).getBoolean("resume", false)
     private fun setResumePending(ctx: Context, v: Boolean) = prefs(ctx).edit().putBoolean("resume", v).apply()
-    private fun canInstall(ctx: Context) = Build.VERSION.SDK_INT < 26 || ctx.packageManager.canRequestPackageInstalls()
+    private fun canInstall(ctx: Context) = ctx.packageManager.canRequestPackageInstalls()
 
     /** Abre a tela do Android para permitir instalar atualizações pelo Bezra Mic. */
     fun openPermission(ctx: Context) {
         setResumePending(ctx, true)
-        if (Build.VERSION.SDK_INT >= 26) {
+        runCatching {
             ctx.startActivity(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}"))
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
-        }
+        }.onFailure { set { it.copy(stage = Stage.ERROR, message = "Abra Configurações > Apps > Bezra Mic e permita instalar apps.") } }
     }
 
     /** Volta das configurações: se a permissão foi dada, continua sozinho. */
@@ -228,7 +277,7 @@ object Updater {
         }
     }
 
-    private fun install(ctx: Context, apk: File) {
+    private fun install(ctx: Context, apk: File, sha: String) {
         set { it.copy(stage = Stage.INSTALLING, progress = 1f) }
         val installer = ctx.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -236,14 +285,27 @@ object Updater {
             if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
         }
         val id = installer.createSession(params)
-        installer.openSession(id).use { s ->
-            s.openWrite("base.apk", 0, apk.length()).use { out ->
-                apk.inputStream().use { it.copyTo(out) }
-                s.fsync(out)
+        try {
+            installer.openSession(id).use { s ->
+                // confere o SHA-256 dos bytes que de fato vão para o instalador (sem janela entre conferir e instalar)
+                val md = MessageDigest.getInstance("SHA-256")
+                s.openWrite("base.apk", 0, apk.length()).use { out ->
+                    apk.inputStream().use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n); out.write(buf, 0, n) }
+                    }
+                    s.fsync(out)
+                }
+                require(hex(md.digest()).equals(sha, ignoreCase = true)) { "o arquivo mudou antes de instalar (SHA-256)" }
+                // Mutável: o instalador do sistema preenche os extras do resultado. A intent é
+                // explícita (componente do próprio app, receptor não exportado): outro app não a usa.
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                val pi = PendingIntent.getBroadcast(ctx, id, Intent(ctx, InstallReceiver::class.java).setPackage(ctx.packageName), flags)
+                s.commit(pi.intentSender)
             }
-            val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
-            val pi = PendingIntent.getBroadcast(ctx, id, Intent(ctx, InstallReceiver::class.java).setPackage(ctx.packageName), flags)
-            s.commit(pi.intentSender)
+        } catch (e: Exception) {
+            runCatching { installer.abandonSession(id) }
+            throw e
         }
     }
 
@@ -253,7 +315,9 @@ object Updater {
                 @Suppress("DEPRECATION")
                 val confirm = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
                 else intent.getParcelableExtra(Intent.EXTRA_INTENT)
-                confirm?.let { ctx.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                // pode ser recusado com o app em segundo plano: não derruba o app, volta para "Atualizar"
+                val opened = confirm != null && runCatching { ctx.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+                if (!opened) set { it.copy(stage = Stage.AVAILABLE) }
             }
             PackageInstaller.STATUS_SUCCESS -> set { State() }
             PackageInstaller.STATUS_FAILURE_ABORTED -> set { it.copy(stage = Stage.AVAILABLE) }

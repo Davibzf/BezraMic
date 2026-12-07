@@ -61,7 +61,7 @@ class CaptureEngine(
         thread = null
     }
 
-    var nextSeq = 0
+    @Volatile var nextSeq = 0
         private set
 
     private fun sourceFor(kind: AudioSourceKind): Int {

@@ -13,7 +13,14 @@ pub fn install(script: &Path) -> Result<&'static str, String> {
     if !script.exists() {
         return Err("Arquivo de instalação não encontrado. Reinstale o Bezra Mic.".into());
     }
-    let out = Command::new("powershell.exe")
+    // caminho absoluto: um "powershell.exe" na pasta do app ou no PATH não é executado no lugar
+    let powershell = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    // ExecutionPolicy Bypass vale só para este processo e só para o nosso script, instalado
+    // junto com o app (a política padrão do Windows bloquearia qualquer .ps1)
+    let out = Command::new(powershell)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script)
         .creation_flags(CREATE_NO_WINDOW)

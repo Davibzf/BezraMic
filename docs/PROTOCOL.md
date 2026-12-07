@@ -38,6 +38,7 @@ Quadro: `[u32 len][u8 tipo][payload]`, com `len = 1 + tamanho do payload`, máxi
 | 0x21 | PONG | cel → PC | `u64 t` (eco) → o PC calcula o RTT |
 | 0x30 | STATE | cel → PC | `u8 mudo`, `u8 bateria (0–100, 255 = ?)`, `u8 fonte` |
 | 0x31 | SET_MUTE | PC → cel | `u8 mudo` |
+| 0x32 | NOTICE | cel → PC | `u8 nível (0 ok, 1 aviso, 2 erro)`, `str8 texto` — aviso que o PC mostra na tela e grava no log, sem desconectar (desde 1.0.2) |
 | 0x3F | BYE | ambos | `u8 motivo` (do celular: 0 normal, 1 parado pelo usuário, 2 falha no microfone: o PC não reconecta sozinho) |
 
 ### Autenticação (PIN de 6 dígitos)
@@ -50,7 +51,9 @@ mac_cel = HMAC-SHA256(PIN, "BZMC-S" ‖ nonce_pc  ‖ nonce_cel)
 ```
 
 O PC aborta se `mac_cel` não confere (impede um falso "celular" na rede). O celular bloqueia por 30 s
-após 5 PINs errados em 60 s. **Limite honesto:** um PIN de 6 dígitos impede conexões não autorizadas,
+após 5 PINs errados em 60 s; cada bloqueio seguinte dobra (até 10 min) e o contador zera após um PIN
+correto ou 1 h sem erros. Antes do AUTH, o celular aceita no máximo 4 conexões pendentes, frames de até
+308 bytes e 10 s para concluir o handshake. **Limite honesto:** um PIN de 6 dígitos impede conexões não autorizadas,
 mas quem gravar o handshake na mesma rede pode testar PINs offline; o áudio não é cifrado. Use em
 redes de confiança (casa, escritório) ou pelo cabo USB.
 

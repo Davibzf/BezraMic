@@ -45,8 +45,13 @@ pub fn verify_client(pin: &str, nonce_server: &[u8; NONCE_LEN], nonce_client: &[
     mac(pin, LABEL_CLIENT, nonce_server, nonce_client).verify_slice(got).is_ok()
 }
 
+/// Nonce de 128 bits do gerador do sistema operacional (CSPRNG, sem estado que possa
+/// repetir entre processos ou após `fork`).
 pub fn random_nonce() -> [u8; NONCE_LEN] {
-    rand::random()
+    use rand::RngCore;
+    let mut n = [0u8; NONCE_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut n);
+    n
 }
 
 /// Normaliza o que o usuário digitou: só dígitos.
@@ -78,8 +83,31 @@ mod tests {
         let ns: [u8; 16] = core::array::from_fn(|i| i as u8);
         let nc: [u8; 16] = core::array::from_fn(|i| 0xF0 | i as u8);
         let hex: String = client_mac("123456", &ns, &nc).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex.len(), 64);
-        println!("KNOWN_VECTOR client_mac = {hex}");
+        // fixado: se mudar, o PC deixa de conversar com o celular
+        assert_eq!(hex, "03418ebce5925342afcfdddc3b2ed71d96c15671c006e56c7c52c7a80454ed6a");
+    }
+
+    #[test]
+    fn nonces_are_bound_in_order() {
+        // trocar os nonces de lugar (reflexão) ou reaproveitar a prova com outro nonce falha
+        let ns = [1u8; 16];
+        let nc = [2u8; 16];
+        let c = client_mac("482913", &ns, &nc);
+        assert!(!verify_client("482913", &nc, &ns, &c));
+        assert!(!verify_client("482913", &ns, &[3u8; 16], &c));
+        let s = server_mac("482913", &nc, &ns);
+        assert!(!verify_server("482913", &ns, &nc, &s));
+        let mut bad = s;
+        bad[31] ^= 1;
+        assert!(!verify_server("482913", &nc, &ns, &bad));
+    }
+
+    #[test]
+    fn nonces_are_random() {
+        let a = random_nonce();
+        let b = random_nonce();
+        assert_ne!(a, b);
+        assert_ne!(a, [0u8; NONCE_LEN]);
     }
 
     #[test]

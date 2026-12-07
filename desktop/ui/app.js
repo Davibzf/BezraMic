@@ -366,7 +366,6 @@ function renderControls() {
   $("#gain-val").textContent = `${S.gainDb > 0 ? "+" : ""}${(+S.gainDb).toFixed(1).replace(".0", "")} dB`;
   $$("#latency button").forEach((b) => b.classList.toggle("active", b.dataset.v === S.latency));
   const noise = S.noise || "normal";
-  $("#update-action").addEventListener("click", () => api.invoke("install_update").catch((e) => toast(String(e), "error")));
   $$("#noise button").forEach((b) => b.classList.toggle("active", b.dataset.v === noise));
   $("#noise-hint").textContent = NOISE_HINT[noise] || "";
   $("#noise-val").textContent = noise === "off" ? "" : "RNNoise";
@@ -434,7 +433,6 @@ function render() {
   renderHero();
   renderOutput();
   renderControls();
-  $("#scan-indicator").classList.toggle("hidden", !(S.discovered || []).length && false);
 }
 
 /* ------------------------------------------------------------------ medidores */
@@ -456,18 +454,24 @@ function onMeter(m) {
 function fmt(v, d = 0) { return Number.isFinite(v) ? v.toFixed(d) : "—"; }
 function renderStats() {
   const on = S && S.conn.status === "connected" && M;
-  const set = (id, html, cls = "") => { const n = $(id); n.className = cls; n.innerHTML = html; };
+  // sem innerHTML: valor e unidade montados com textContent
+  const set = (id, value, unit = "", cls = "") => {
+    const n = $(id);
+    n.className = cls;
+    if (unit) n.replaceChildren(value, el("small", { text: unit }));
+    else n.textContent = value;
+  };
   if (!on) {
     ["#st-lat", "#st-rtt", "#st-jit", "#st-buf", "#st-loss", "#st-rate"].forEach((id) => set(id, "—"));
     return;
   }
   const lat = M.latencyMs;
-  set("#st-lat", `≈${fmt(lat)}<small>ms</small>`, lat < 80 ? "good" : lat < 150 ? "warn" : "bad");
-  set("#st-rtt", `${fmt(M.rttMs, M.rttMs < 10 ? 1 : 0)}<small>ms</small>`, M.rttMs < 20 ? "" : M.rttMs < 60 ? "warn" : "bad");
-  set("#st-jit", `${fmt(M.jitterMs, 1)}<small>ms</small>`, M.jitterMs < 5 ? "" : M.jitterMs < 15 ? "warn" : "bad");
-  set("#st-buf", `${fmt(M.bufferMs)}<small>ms</small>`);
-  set("#st-loss", `${fmt(M.lossPct, M.lossPct < 10 ? 1 : 0)}<small>%</small>`, M.lossPct < 1 ? "" : M.lossPct < 5 ? "warn" : "bad");
-  set("#st-rate", `${fmt(M.kbps)}<small>kb/s</small>`);
+  set("#st-lat", `≈${fmt(lat)}`, "ms", lat < 80 ? "good" : lat < 150 ? "warn" : "bad");
+  set("#st-rtt", fmt(M.rttMs, M.rttMs < 10 ? 1 : 0), "ms", M.rttMs < 20 ? "" : M.rttMs < 60 ? "warn" : "bad");
+  set("#st-jit", fmt(M.jitterMs, 1), "ms", M.jitterMs < 5 ? "" : M.jitterMs < 15 ? "warn" : "bad");
+  set("#st-buf", fmt(M.bufferMs), "ms");
+  set("#st-loss", fmt(M.lossPct, M.lossPct < 10 ? 1 : 0), "%", M.lossPct < 1 ? "" : M.lossPct < 5 ? "warn" : "bad");
+  set("#st-rate", fmt(M.kbps), "kb/s");
 }
 
 function resizeCanvas() {
@@ -546,6 +550,8 @@ function setupUi() {
     })
   );
   $("#usb-refresh").addEventListener("click", () => api.invoke("refresh_usb"));
+  // registrado uma vez só (antes ficava em renderControls e acumulava um ouvinte por render)
+  $("#update-action").addEventListener("click", () => api.invoke("install_update").catch((e) => toast(errText(e), "err")));
 
   $("#manual-form").addEventListener("submit", (e) => {
     e.preventDefault();

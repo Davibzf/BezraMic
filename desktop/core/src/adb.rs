@@ -1,8 +1,16 @@
 //! Conexão por cabo USB via ADB (`adb forward`): o PC abre a porta local 48650 e o ADB a
 //! encaminha, pelo cabo, para o servidor do app no celular. Latência de cabo, imune a Wi-Fi.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Prazo para comandos do ADB: com o servidor travado ou um aparelho em estado estranho o
+/// `adb` pode ficar parado indefinidamente, e quem chama (a interface) não pode travar junto.
+const ADB_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdbDevice {
@@ -35,7 +43,9 @@ impl Adb {
             candidates.push(r.join("adb").join(ADB_EXE));
         }
         if let Some(path) = std::env::var_os("PATH") {
-            for d in std::env::split_paths(&path) {
+            // entradas relativas ("." ou vazias) resolveriam contra a pasta atual: um `adb.exe`
+            // plantado ali seria executado (binary planting). Só caminhos absolutos.
+            for d in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
                 candidates.push(d.join(ADB_EXE));
             }
         }
@@ -66,17 +76,20 @@ impl Adb {
     }
 
     pub fn devices(&self) -> Result<Vec<AdbDevice>, String> {
-        let out = self.cmd().args(["devices", "-l"]).output().map_err(|e| format!("Não foi possível executar o ADB: {e}"))?;
+        let out = run(self.cmd().args(["devices", "-l"]), ADB_TIMEOUT).map_err(|e| format!("Não foi possível executar o ADB: {e}"))?;
         Ok(parse_devices(&String::from_utf8_lossy(&out.stdout)))
     }
 
     /// `adb -s SERIAL forward tcp:LOCAL tcp:REMOTE`
     pub fn forward(&self, serial: &str, local: u16, remote: u16) -> Result<(), String> {
-        let out = self
-            .cmd()
-            .args(["-s", serial, "forward", &format!("tcp:{local}"), &format!("tcp:{remote}")])
-            .output()
-            .map_err(|e| format!("Falha ao executar o ADB: {e}"))?;
+        if !valid_serial(serial) {
+            return Err("Número de série do aparelho inválido".into());
+        }
+        let out = run(
+            self.cmd().args(["-s", serial, "forward", &format!("tcp:{local}"), &format!("tcp:{remote}")]),
+            ADB_TIMEOUT,
+        )
+        .map_err(|e| format!("Falha ao executar o ADB: {e}"))?;
         if out.status.success() {
             Ok(())
         } else {
@@ -85,11 +98,72 @@ impl Adb {
     }
 
     pub fn remove_forward(&self, serial: &str, local: u16) {
-        let _ = self.cmd().args(["-s", serial, "forward", "--remove", &format!("tcp:{local}")]).output();
+        if valid_serial(serial) {
+            let _ = run(self.cmd().args(["-s", serial, "forward", "--remove", &format!("tcp:{local}")]), ADB_TIMEOUT);
+        }
     }
 
     pub fn kill_server(&self) {
-        let _ = self.cmd().arg("kill-server").output();
+        let _ = run(self.cmd().arg("kill-server"), ADB_TIMEOUT);
+    }
+}
+
+/// Número de série aceitável para passar ao `adb -s`. Não há shell envolvido (sem injeção
+/// de comandos), mas o valor vem do aparelho/configuração: recusa vazio, muito longo,
+/// começando com `-` (seria lido como opção) e caracteres fora do que o ADB usa
+/// (`R5CT1234ABC`, `emulator-5554`, `192.168.0.5:5555`, `adb-XYZ._adb-tls-connect._tcp`).
+pub fn valid_serial(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'[' | b']' | b'%' | b'@'))
+}
+
+/// Executa com prazo: lê stdout/stderr em threads (evita travar com o pipe cheio) e mata o
+/// processo se passar do tempo.
+fn run(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
+    let mut child = cmd.spawn()?;
+    let out_t = drain(child.stdout.take());
+    let err_t = drain(child.stderr.take());
+    let status = wait_deadline(&mut child, timeout)?;
+    // se um processo filho do adb (o servidor iniciado agora) herdou o pipe, o fim do arquivo
+    // nunca chega: espera só um pouco pela saída em vez de travar
+    let grace = Duration::from_millis(500);
+    let stdout = out_t.recv_timeout(grace).unwrap_or_default();
+    let stderr = err_t.recv_timeout(grace).unwrap_or_default();
+    match status {
+        Some(status) => Ok(Output { status, stdout, stderr }),
+        None => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "o ADB não respondeu a tempo")),
+    }
+}
+
+fn drain<R: Read + Send + 'static>(src: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(mut r) = src {
+            // limite de 1 MiB: saída do adb é pequena; o resto é descartado
+            let _ = r.by_ref().take(1 << 20).read_to_end(&mut v);
+            let _ = tx.send(std::mem::take(&mut v));
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
+        }
+        let _ = tx.send(v);
+    });
+    rx
+}
+
+fn wait_deadline(child: &mut Child, timeout: Duration) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return Ok(Some(st));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -125,5 +199,36 @@ mod tests {
         assert_eq!(d[0].state, "device");
         assert_eq!(d[1].state, "unauthorized");
         assert_eq!(d[1].model, "emulator-5554");
+    }
+
+    #[test]
+    fn serial_validation() {
+        for ok in ["R5CT1234ABC", "emulator-5554", "192.168.0.5:5555", "adb-R5CT-abc._adb-tls-connect._tcp", "[fe80::1%wlan0]:5555"] {
+            assert!(valid_serial(ok), "{ok}");
+        }
+        for bad in ["", "-H", "--remove-all", "a b", "x;rm -rf /", "a\nb", "$(id)", "a\"b"] {
+            assert!(!valid_serial(bad), "{bad:?}");
+        }
+        assert!(!valid_serial(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn parse_ignores_noise() {
+        assert!(parse_devices("").is_empty());
+        assert!(parse_devices("List of devices attached\n\n   \n").is_empty());
+        assert!(parse_devices("garbage\nmore garbage device").is_empty());
+        let d = parse_devices("List of devices attached\nonlyserial\n");
+        assert!(d.is_empty(), "linha sem estado não vira aparelho");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_times_out() {
+        let t0 = Instant::now();
+        let r = run(Command::new("sleep").arg("5").stdout(Stdio::piped()).stderr(Stdio::piped()), Duration::from_millis(200));
+        assert!(r.is_err());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let ok = run(Command::new("echo").arg("oi").stdout(Stdio::piped()).stderr(Stdio::piped()), Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "oi");
     }
 }

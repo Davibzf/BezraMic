@@ -1,0 +1,85 @@
+# Histórico de versões
+
+Todas as mudanças importantes do Bezra Mic ficam aqui. O formato segue o
+[Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e as versões seguem o
+[Versionamento Semântico](https://semver.org/lang/pt-BR/).
+
+Ao lançar uma versão, troque `[Não lançado]` por `[X.Y.Z] - AAAA-MM-DD` (a mesma versão de
+`desktop/src-tauri/tauri.conf.json`). O GitHub Actions copia a seção da versão para as notas da Release,
+e o site mostra os itens dela no histórico de novidades.
+
+## [Não lançado]
+
+## [1.2.0] - 2026-12-07
+
+Versão de auditoria completa de segurança e qualidade.
+
+### Segurança
+- PC: a atualização automática exige o SHA-256 informado pelo GitHub, confere cada redirecionamento, salva o instalador na pasta do próprio app e confere o arquivo de novo logo antes de executar.
+- PC: textos vindos da rede (nome do aparelho, avisos do celular) são limpos antes de aparecer na tela; permissões da janela reduzidas ao mínimo e CSP mais rígida.
+- PC: o PowerShell é chamado pelo caminho completo do sistema, e o instalador do VB-CABLE só roda se for assinado pela VB-Audio (nome exato) e fica travado contra troca até terminar.
+- PC: o handshake tem prazo total (uma conexão lenta de propósito não trava mais o app), o áudio UDP só é aceito do IP e da porta do celular, e respostas de descoberta falsas não roubam o endereço de um aparelho conhecido.
+- PC: um falso "celular" na rede não consegue mais apagar os aparelhos salvos respondendo "PIN incorreto".
+- PC: o `adb` não é procurado em pastas relativas, os números de série são validados e todas as chamadas têm limite de tempo.
+- Android: no máximo 4 conexões aguardando PIN, 10 s para concluir o handshake e mensagens pequenas antes da autenticação.
+- Android: o bloqueio contra força bruta do PIN vale para todas as conexões ao mesmo tempo e dobra a cada novo bloqueio (até 10 min).
+- Android: o servidor só aceita conexões da rede local (Wi-Fi, hotspot, USB e Tailscale), nunca dos dados móveis.
+- Android: a atualização exige SHA-256, recusa versões mais antigas ou de outro pacote e confere o APK de novo ao instalar.
+- Android: o PIN e o IP não aparecem mais na notificação com a tela bloqueada, e não vão para o backup na nuvem.
+- CI: ações do GitHub fixadas por SHA, token só de leitura (escrita apenas no job que publica a Release) e limite de tempo em todos os jobs; o keystore é apagado logo depois do build.
+- Release: publicada só depois de todos os arquivos enviados, com `SHA256SUMS.txt` para conferir os downloads.
+- Site: cabeçalhos de segurança (CSP, HSTS, Referrer-Policy, Permissions-Policy) e sem scripts embutidos.
+
+### Corrigido
+- PC: um clique em "Atualizar agora" podia disparar a instalação várias vezes.
+- PC: ganho inválido ou taxa de amostragem zero não deixam mais o áudio mudo ou travado; amostras inválidas são zeradas.
+- PC: conexões por IPv6 funcionam no áudio UDP.
+- Android: corridas entre parar o microfone e uma conexão chegando ao mesmo tempo; o erro "porta ocupada" volta a aparecer.
+
+### Documentação
+- `SECURITY.md` (como relatar falhas e modelo de ameaças) e este histórico de versões.
+- Mensagem NOTICE e limites do handshake documentados em `docs/PROTOCOL.md`.
+
+## [1.1.0] - 2026-12-07
+
+### Adicionado
+- Redução de ruído por IA no PC (RNNoise), com quatro níveis que mudam na hora: Desligada, Suave, IA (padrão) e Máxima.
+- Atualização automática pelo próprio app: o PC baixa o instalador novo em segundo plano e instala com um clique; o Android baixa o APK, confere o SHA-256 e a assinatura e instala por cima.
+
+## [1.0.3] - 2026-12-07
+
+### Corrigido
+- Queda logo depois de conectar em alguns celulares: o Android enviava mensagens de controle pela thread principal (NetworkOnMainThreadException) e a conexão fechava sem aviso.
+
+## [1.0.2] - 2026-12-07
+
+### Corrigido
+- O celular não derruba mais a conexão quando o microfone falha: a captura tenta reabrir sozinha.
+
+### Adicionado
+- Avisos do celular (mensagem NOTICE) aparecem na tela e no log do PC, sem desconectar.
+- Encerramento ordenado (BYE) para o motivo da desconexão chegar ao PC.
+
+## [1.0.1] - 2026-12-07
+
+### Adicionado
+- Microfone virtual (VB-CABLE) instalado automaticamente no Windows: o instalador e o botão "Instalar agora" baixam o pacote oficial, conferem a assinatura digital e instalam em modo silencioso.
+
+### Corrigido
+- Laço de reconexão: o PC para de reconectar após 3 quedas rápidas seguidas e mostra o motivo real.
+- Leitor de quadros do PC não perde mais bytes quando a leitura expira; áudio UDP conta como sinal de vida.
+
+## [1.0.0] - 2026-12-06
+
+### Adicionado
+- Primeira versão: celular Android como microfone do PC (Windows, Linux e macOS), por Wi-Fi ou cabo USB.
+- Áudio PCM de 16 bits a 48 kHz sem compressão, jitter buffer adaptativo e anti-perda por redundância.
+- Pareamento por PIN de 6 dígitos com desafio-resposta HMAC-SHA256.
+
+[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Davibzf/BezraMic/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/Davibzf/BezraMic/compare/v1.0.3...v1.1.0
+[1.0.3]: https://github.com/Davibzf/BezraMic/compare/v1.0.2...v1.0.3
+[1.0.2]: https://github.com/Davibzf/BezraMic/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/Davibzf/BezraMic/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/Davibzf/BezraMic/releases/tag/v1.0.0

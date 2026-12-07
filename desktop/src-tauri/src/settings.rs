@@ -1,7 +1,8 @@
 //! Preferências persistidas em `settings.json` na pasta de configuração do app.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -68,14 +69,20 @@ impl Settings {
     }
 
     /// Grava de forma atômica (arquivo temporário + rename) para nunca corromper.
+    ///
+    /// O arquivo guarda os PINs de pareamento: fica na pasta de configuração do usuário
+    /// (no Windows, `%APPDATA%`, já restrita ao usuário) e, no Linux/macOS, com permissão 0600.
     pub fn save(&self, path: &PathBuf) {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
         let tmp = path.with_extension("json.tmp");
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            if fs::write(&tmp, s).is_ok() {
-                let _ = fs::rename(&tmp, path);
+        let Ok(s) = serde_json::to_string_pretty(self) else { return };
+        match write_private(&tmp, s.as_bytes()).and_then(|_| fs::rename(&tmp, path)) {
+            Ok(()) => {}
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                log::warn!("não consegui salvar as preferências: {e}");
             }
         }
     }
@@ -101,5 +108,46 @@ impl Settings {
         } else {
             self.devices.push(d);
         }
+    }
+}
+
+/// Cria/trunca o arquivo legível só pelo dono (Unix) e grava tudo no disco.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        // arquivo antigo, criado antes com outra permissão
+        if let Ok(m) = fs::metadata(path) {
+            if m.permissions().mode() & 0o077 != 0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    f.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_and_loads_privately() {
+        let dir = std::env::temp_dir().join(format!("bzmic-settings-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut s = Settings::default();
+        s.upsert_device(SavedDevice { id: "a".into(), name: "Moto".into(), pin: "123456".into(), ..Default::default() });
+        s.save(&path);
+        assert_eq!(Settings::load(&path), s);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 }

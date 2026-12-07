@@ -332,38 +332,51 @@ impl Message {
     }
 }
 
+/// Leitor de campos com verificação de limites: nunca entra em pânico com entrada
+/// truncada ou maliciosa — devolve [`ProtoError::Malformed`].
 pub struct R<'a>(pub &'a [u8]);
 impl<'a> R<'a> {
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], ProtoError> {
-        if self.0.len() < n {
-            return Err(ProtoError::Malformed);
-        }
-        let (a, b) = self.0.split_at(n);
+        let (a, b) = self.0.split_at_checked(n).ok_or(ProtoError::Malformed)?;
         self.0 = b;
         Ok(a)
     }
     pub fn u8(&mut self) -> Result<u8, ProtoError> {
-        Ok(self.take(1)?[0])
+        Ok(u8::from_le_bytes(self.arr()?))
     }
     pub fn u16(&mut self) -> Result<u16, ProtoError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        Ok(u16::from_le_bytes(self.arr()?))
     }
     pub fn u32(&mut self) -> Result<u32, ProtoError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.arr()?))
     }
     pub fn u64(&mut self) -> Result<u64, ProtoError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(self.arr()?))
     }
     pub fn arr<const N: usize>(&mut self) -> Result<[u8; N], ProtoError> {
-        Ok(self.take(N)?.try_into().unwrap())
+        let (a, b) = self.0.split_first_chunk::<N>().ok_or(ProtoError::Malformed)?;
+        self.0 = b;
+        Ok(*a)
     }
     pub fn str8(&mut self) -> Result<String, ProtoError> {
-        let n = self.u8()? as usize;
+        let n = usize::from(self.u8()?);
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
     pub fn rest(&self) -> &'a [u8] {
         self.0
     }
+}
+
+/// Limpa texto vindo da rede antes de exibir ou registrar em log: remove caracteres de
+/// controle (quebras de linha forjadas no log, sequências de terminal) e marcas de
+/// direção bidirecional (U+202A–U+202E, U+2066–U+2069), que permitem disfarçar nomes
+/// ("Celular do Davi" lido de trás para frente).
+pub fn sanitize_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'))
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Lê um quadro TCP completo para `buf` (reaproveitado entre chamadas, sem alocação
@@ -388,12 +401,17 @@ pub fn read_frame<'b, Rd: Read>(rd: &mut Rd, buf: &'b mut Vec<u8>) -> Result<&'b
 /// `read_frame` usa `read_exact`: se o tempo de leitura expira com metade do quadro lido, os
 /// bytes já recebidos se perdem e o fluxo fica dessincronizado. Este leitor guarda o que já
 /// chegou e continua de onde parou na próxima chamada.
-#[derive(Default)]
 pub struct FrameReader {
     buf: Vec<u8>,
     have: usize,
     want: usize,
     done: bool,
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FrameReader {
@@ -412,7 +430,9 @@ impl FrameReader {
         loop {
             if self.have == self.want {
                 if self.want == 4 {
-                    let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+                    let mut hdr = [0u8; 4];
+                    hdr.copy_from_slice(&self.buf[..4]);
+                    let len = u32::from_le_bytes(hdr) as usize;
                     if len == 0 {
                         return Err(ProtoError::Malformed);
                     }
@@ -679,5 +699,131 @@ mod tests {
     fn rejects_huge_frames() {
         let mut cur = io::Cursor::new((MAX_FRAME as u32 + 1).to_le_bytes().to_vec());
         assert!(matches!(read_frame(&mut cur, &mut Vec::new()), Err(ProtoError::TooLarge(_))));
+    }
+}
+
+/// Testes "tipo fuzz": entrada aleatória, truncada e com bits trocados nunca pode causar
+/// pânico, alocação desproporcional ou laço infinito nos decodificadores.
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    fn samples() -> Vec<Vec<u8>> {
+        let mut v = vec![
+            Message::Hello(Hello { version: 1, flags: 0, device_id: [1; 8], nonce: [2; 16], name: "Pixel ção".into() }).encode(),
+            Message::Auth(Auth { version: 1, nonce: [3; 16], mac: [4; 32], transport: Transport::Udp, name: "PC".into() }).encode(),
+            Message::AuthOk(AuthOk { mac: [5; 32], session_id: 9, sample_rate: 48000, channels: 1, frame_samples: 480, codec: Codec::Pcm16, flags: 1 })
+                .encode(),
+            Message::AuthFail { reason: FailReason::BadPin, retry_after_ms: 1 }.encode(),
+            Message::Ping(1).encode(),
+            Message::Pong(2).encode(),
+            Message::State(PhoneState { muted: false, battery: 1, source: 0 }).encode(),
+            Message::Notice { level: 1, text: "oi".into() }.encode(),
+            Message::Bye(1).encode(),
+        ];
+        let mut a = Vec::new();
+        build_audio(&mut a, 3, Some(&[7u8; 960]), Some(Some(&[8u8; 960])));
+        v.push(Message::Audio(a).encode());
+        v
+    }
+
+    #[test]
+    fn decode_never_panics_on_truncation_or_bitflips() {
+        let mut rng = StdRng::seed_from_u64(0xB3A);
+        for enc in samples() {
+            let body = &enc[4..];
+            // todas as truncagens
+            for n in 0..=body.len() {
+                let _ = Message::decode(&body[..n]);
+            }
+            // trocas de bits aleatórias
+            for _ in 0..500 {
+                let mut b = body.to_vec();
+                let i = rng.gen_range(0..b.len());
+                b[i] ^= 1 << rng.gen_range(0..8);
+                let _ = Message::decode(&b);
+            }
+        }
+    }
+
+    #[test]
+    fn decoders_survive_random_garbage() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..20_000 {
+            let n = rng.gen_range(0..300);
+            let b: Vec<u8> = (0..n).map(|_| rng.gen()).collect();
+            let _ = Message::decode(&b);
+            let _ = parse_audio(&b, 960);
+            let _ = parse_audio(&b, 0);
+            let _ = parse_discovery_reply(&b);
+            let mut d = DISCOVER_REPLY.to_vec();
+            d.extend_from_slice(&b);
+            let _ = parse_discovery_reply(&d);
+            // str8 com tamanho maior que o restante
+            let mut r = R(&b);
+            let _ = r.str8();
+        }
+    }
+
+    #[test]
+    fn audio_truncations_are_rejected() {
+        let mut v = Vec::new();
+        build_audio(&mut v, 1, Some(&[1u8; 960]), Some(Some(&[2u8; 960])));
+        for n in 0..v.len() {
+            assert!(parse_audio(&v[..n], 960).is_err(), "aceitou pacote truncado em {n}");
+        }
+        assert!(parse_audio(&v, 960).is_ok());
+    }
+
+    #[test]
+    fn frame_reader_rejects_bad_lengths_and_default_is_usable() {
+        // `Default` não pode montar um leitor quebrado (antes: fatia [4..0] → pânico)
+        let mut fr = FrameReader::default();
+        let mut cur = io::Cursor::new(Message::Ping(5).encode());
+        assert_eq!(Message::decode(fr.poll(&mut cur).unwrap().unwrap()).unwrap(), Message::Ping(5));
+
+        let mut fr = FrameReader::new();
+        let mut cur = io::Cursor::new(0u32.to_le_bytes().to_vec());
+        assert!(matches!(fr.poll(&mut cur), Err(ProtoError::Malformed)));
+
+        let mut fr = FrameReader::new();
+        let mut cur = io::Cursor::new(u32::MAX.to_le_bytes().to_vec());
+        assert!(matches!(fr.poll(&mut cur), Err(ProtoError::TooLarge(_))));
+
+        let mut cur = io::Cursor::new(0u32.to_le_bytes().to_vec());
+        assert!(matches!(read_frame(&mut cur, &mut Vec::new()), Err(ProtoError::Malformed)));
+    }
+
+    #[test]
+    fn frame_reader_random_streams() {
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..2000 {
+            let n = rng.gen_range(0..64);
+            let mut b: Vec<u8> = (0..n).map(|_| rng.gen()).collect();
+            // às vezes um cabeçalho plausível seguido de lixo curto
+            if rng.gen_bool(0.5) {
+                let len: u32 = rng.gen_range(1..40);
+                b.splice(0..0, len.to_le_bytes());
+            }
+            let mut cur = io::Cursor::new(b);
+            let mut fr = FrameReader::new();
+            for _ in 0..8 {
+                match fr.poll(&mut cur) {
+                    Ok(Some(f)) => {
+                        let _ = Message::decode(f);
+                    }
+                    Ok(None) => unreachable!("Cursor não expira"),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_strips_controls_and_bidi() {
+        assert_eq!(sanitize_text("Pixel\n[INFO] falso\x1b[31m"), "Pixel[INFO] falso[31m");
+        assert_eq!(sanitize_text("abc\u{202E}fdp.exe"), "abcfdp.exe");
+        assert_eq!(sanitize_text("  Galaxy ção  "), "Galaxy ção");
     }
 }

@@ -1,15 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissões da janela principal do Bezra Mic",
+  "description": "Permissões da janela principal do Bezra Mic (mínimo necessário: eventos do Rust, arrastar/minimizar/maximizar a janela sem bordas). Todo o resto passa pelos comandos do app.",
   "windows": ["main"],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-start-dragging",
-    "core:window:allow-minimize",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
-    "core:window:allow-close"
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-minimize"
   ]
 }

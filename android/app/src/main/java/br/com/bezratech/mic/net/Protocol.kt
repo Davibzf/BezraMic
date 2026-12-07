@@ -18,6 +18,8 @@ object Protocol {
     const val TCP_PORT = 48650
     const val DISCOVERY_PORT = 48651
     const val MAX_FRAME = 64 * 1024
+    /** Maior AUTH válido: tipo + versão + nonce + mac + transporte + str8 (até 255 bytes). */
+    const val MAX_AUTH_FRAME = 1 + 2 + 16 + 32 + 1 + 1 + 255
     const val NONCE_LEN = 16
     const val MAC_LEN = 32
     const val DEVICE_ID_LEN = 8
@@ -131,12 +133,16 @@ object Protocol {
     /** Aviso para o PC (o PC mostra na tela e grava no log). */
     fun notice(level: Int, text: String) = Writer(NOTICE, 260).u8(level).str8(text).finish()
 
-    /** Lê `[u32 len][tipo][payload]` e devolve `[tipo][payload]` (reaproveita `buf` se couber). */
-    fun readFrame(input: DataInputStream, header: ByteArray, buf: ByteArray): Pair<ByteArray, Int> {
+    /**
+     * Lê `[u32 len][tipo][payload]` e devolve `[tipo][payload]` (reaproveita `buf` se couber).
+     * `maxLen` limita o tamanho aceito (antes da autenticação, só o necessário para o AUTH:
+     * um estranho na rede não consegue fazer o celular alocar 64 KiB por conexão).
+     */
+    fun readFrame(input: DataInputStream, header: ByteArray, buf: ByteArray, maxLen: Int = MAX_FRAME): Pair<ByteArray, Int> {
         input.readFully(header, 0, 4)
         val len = (header[0].toInt() and 0xFF) or ((header[1].toInt() and 0xFF) shl 8) or
             ((header[2].toInt() and 0xFF) shl 16) or ((header[3].toInt() and 0xFF) shl 24)
-        if (len <= 0 || len > MAX_FRAME) throw IOException("quadro inválido ($len)")
+        if (len <= 0 || len > maxLen) throw IOException("quadro inválido ($len)")
         val target = if (len <= buf.size) buf else ByteArray(len)
         input.readFully(target, 0, len)
         return target to len
@@ -165,6 +171,54 @@ object Protocol {
         bb.put(DISCOVER_REPLY).putShort(VERSION.toShort()).putShort(TCP_PORT.toShort())
             .put((if (busy) 1 else 0).toByte()).put(deviceId).put(n.size.toByte()).put(n)
         return bb.array()
+    }
+
+    /**
+     * Endereço de quem pode falar com o celular: rede local (privada, link-local, ULA IPv6),
+     * loopback (USB via `adb forward`) e CGNAT/VPNs de malha (100.64/10, ex.: Tailscale).
+     * Endereços públicos são recusados: se a operadora entregar um IP público (comum em IPv6
+     * nos dados móveis), o servidor de PIN não fica exposto à internet nem vira refletor de UDP.
+     */
+    fun isLocalPeer(addr: java.net.InetAddress): Boolean {
+        if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
+        val b = addr.address
+        return when (addr) {
+            is java.net.Inet4Address -> (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64
+            is java.net.Inet6Address -> (b[0].toInt() and 0xFE) == 0xFC // fc00::/7 (ULA)
+            else -> false
+        }
+    }
+
+    /**
+     * Endereço aceito pelo servidor: faixa privada/local ([isLocalPeer]) ou na mesma sub-rede de uma
+     * interface do próprio celular que não seja de dados móveis (redes locais com IP público).
+     */
+    fun isAllowedPeer(addr: java.net.InetAddress): Boolean = isLocalPeer(addr) || onLocalSubnet(addr)
+
+    private val CELLULAR = Regex("^(rmnet|ccmni|pdp|wwan|v4-rmnet|clat|seth|ppp).*")
+
+    private fun onLocalSubnet(addr: java.net.InetAddress): Boolean = runCatching {
+        val target = addr.address
+        java.net.NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty()
+            .filter { it.isUp && !CELLULAR.matches(it.name.lowercase()) }
+            .flatMap { it.interfaceAddresses.asSequence() }
+            .any { ia ->
+                val mine = ia.address?.address ?: return@any false
+                val prefix = ia.networkPrefixLength.toInt()
+                mine.size == target.size && prefix in 8..(mine.size * 8) && samePrefix(mine, target, prefix)
+            }
+    }.getOrDefault(false)
+
+    internal fun samePrefix(a: ByteArray, b: ByteArray, bits: Int): Boolean {
+        var left = bits
+        var i = 0
+        while (left > 0) {
+            val mask = if (left >= 8) 0xFF else (0xFF shl (8 - left)) and 0xFF
+            if ((a[i].toInt() and mask) != (b[i].toInt() and mask)) return false
+            left -= 8
+            i++
+        }
+        return true
     }
 
     fun startsWith(b: ByteArray, len: Int, magic: ByteArray): Boolean {

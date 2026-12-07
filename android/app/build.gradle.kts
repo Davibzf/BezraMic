@@ -24,8 +24,8 @@ android {
         applicationId = "br.com.bezratech.mic"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.1.0"
+        versionCode = 6
+        versionName = "1.2.0"
     }
 
     signingConfigs {
@@ -37,6 +37,8 @@ android {
                 keyAlias = secret("BEZRA_KEY_ALIAS")
                 keyPassword = secret("BEZRA_KEY_PASSWORD")
             } else {
+                // não falha (builds locais/CI de PR), mas deixa claro: este APK não atualiza um release oficial
+                logger.warn("Bezra Mic: BEZRA_KEYSTORE ausente, release assinado com a chave de DEBUG")
                 val debug = getByName("debug")
                 storeFile = debug.storeFile
                 storePassword = debug.storePassword

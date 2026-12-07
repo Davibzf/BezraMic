@@ -162,7 +162,6 @@ pub struct Snapshot {
     /// Windows: instalação do microfone virtual em andamento.
     pub vmic_installing: bool,
     pub update: Option<UpdateView>,
-    pub app_version: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,7 +204,8 @@ struct Inner {
     last_reason: Option<String>,
     vmic_installing: bool,
     update: Option<UpdateView>,
-    update_file: Option<PathBuf>,
+    /// Instalador baixado e o SHA-256 conferido (conferido de novo antes de executar).
+    update_file: Option<(PathBuf, String)>,
     outputs: Vec<String>,
     usb: UsbView,
     last_net: (Instant, u64),
@@ -265,10 +265,55 @@ fn fail_message(r: FailReason, retry_ms: u32) -> String {
     }
 }
 
+/// Texto vindo da rede (nome do celular, avisos, motivos de queda): sem caracteres de
+/// controle nem de direção do texto (evita nomes "disfarçados") e com tamanho limitado.
+pub fn display_text(s: &str, max_chars: usize) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .take(max_chars)
+        .collect();
+    clean.trim().to_string()
+}
+
+const NAME_MAX: usize = 64;
+const MESSAGE_MAX: usize = 300;
+
+/// PIN digitado pelo usuário: `Ok(None)` = não informado (usa o salvo).
+fn user_pin(pin: Option<String>) -> Result<Option<String>, String> {
+    let Some(p) = pin else { return Ok(None) };
+    if p.len() > 32 {
+        return Err("O PIN tem 6 dígitos.".into());
+    }
+    let p = normalize_pin(&p);
+    if p.is_empty() {
+        Ok(None)
+    } else if valid_pin(&p) {
+        Ok(Some(p))
+    } else {
+        Err("O PIN tem 6 dígitos.".into())
+    }
+}
+
+fn valid_pin(p: &str) -> bool {
+    (4..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn latency_name(s: &str) -> &'static str {
+    match LatencyProfile::from_name(s) {
+        LatencyProfile::Ultra => "ultra",
+        LatencyProfile::Balanced => "balanced",
+        LatencyProfile::Stable => "stable",
+    }
+}
+
 pub fn parse_address(s: &str) -> Result<SocketAddr, String> {
     let s = s.trim();
     if s.is_empty() {
         return Err("Digite o IP que aparece no celular.".into());
+    }
+    if s.len() > 253 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Endereço inválido.".into());
     }
     if let Ok(a) = s.parse::<SocketAddr>() {
         return Ok(a);
@@ -408,12 +453,18 @@ impl Engine {
         if !in_app {
             return;
         }
-        let asset = rel.asset.expect("asset");
+        let Some(asset) = rel.asset else { return };
         self.set_update(|u| u.state = "downloading".into());
-        let dir = std::env::temp_dir().join("BezraMic-update");
+        // pasta do próprio app (por usuário), não a pasta temporária compartilhada
+        let dir = self
+            .app
+            .path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("br.com.bezratech.mic"))
+            .join("updates");
         match crate::updater::download(&asset, &dir, |p| self.set_update(|u| u.progress = p)) {
-            Ok(path) => {
-                self.inner.lock().update_file = Some(path);
+            Ok(file) => {
+                self.inner.lock().update_file = Some(file);
                 self.set_update(|u| {
                     u.state = "ready".into();
                     u.progress = 1.0;
@@ -437,10 +488,12 @@ impl Engine {
             (g.update_file.clone(), g.update.as_ref().map(|u| u.state.clone()))
         };
         match (state.as_deref(), file) {
-            (Some("ready"), Some(path)) => {
+            (Some("ready"), Some((path, sha256))) => {
                 self.set_update(|u| u.state = "installing".into());
                 log::info!("instalando atualização: {}", path.display());
-                if let Err(e) = crate::updater::launch_installer(&path) {
+                if let Err(e) = crate::updater::launch_installer(&path, &sha256) {
+                    log::warn!("atualização: {e}");
+                    self.inner.lock().update_file = None;
                     self.set_update(|u| {
                         u.state = "error".into();
                         u.message = Some(e.clone());
@@ -463,6 +516,7 @@ impl Engine {
                 Ok(())
             }
             (Some("downloading"), _) => Err("A atualização ainda está sendo baixada.".into()),
+            (Some("installing"), _) => Ok(()), // clique repetido: o instalador já foi aberto
             _ => {
                 use tauri_plugin_opener::OpenerExt;
                 self.app.opener().open_url(crate::updater::RELEASES_PAGE, None::<&str>).map_err(|e| e.to_string())
@@ -517,6 +571,9 @@ impl Engine {
     }
 
     pub fn set_gain(&self, db: f32) {
+        if !db.is_finite() {
+            return;
+        }
         let db = db.clamp(-24.0, 24.0);
         self.playout.set_gain_db(db);
         let mut g = self.inner.lock();
@@ -535,9 +592,10 @@ impl Engine {
     }
 
     pub fn set_latency(&self, profile: String) {
-        self.playout.set_profile(LatencyProfile::from_name(&profile));
+        let name = latency_name(&profile);
+        self.playout.set_profile(LatencyProfile::from_name(name));
         let mut g = self.inner.lock();
-        g.settings.latency = profile;
+        g.settings.latency = name.into();
         g.settings.save(&self.settings_path);
         drop(g);
         self.schedule_emit();
@@ -551,7 +609,7 @@ impl Engine {
             "connectOnStart" => s.connect_on_start = value.as_bool().unwrap_or(true),
             "startMinimized" => s.start_minimized = value.as_bool().unwrap_or(false),
             "closeToTray" => s.close_to_tray = value.as_bool().unwrap_or(true),
-            "theme" => s.theme = value.as_str().unwrap_or("dark").to_string(),
+            "theme" => s.theme = if value.as_str() == Some("light") { "light" } else { "dark" }.into(),
             _ => return Err(format!("preferência desconhecida: {key}")),
         }
         g.settings.save(&self.settings_path);
@@ -589,31 +647,29 @@ impl Engine {
 
     pub fn connect_wifi(&self, address: &str, pin: Option<String>, device_id: Option<String>) -> Result<(), String> {
         let addr = parse_address(address)?;
-        let pin = {
-            let g = self.inner.lock();
-            let saved = device_id
-                .as_deref()
-                .and_then(|id| g.settings.device(id))
-                .or_else(|| g.settings.devices.iter().find(|d| d.last_addr.as_deref().map(|a| parse_address(a).ok() == Some(addr)).unwrap_or(false)));
-            match pin.map(|p| normalize_pin(&p)).filter(|p| !p.is_empty()) {
-                Some(p) => p,
-                None => saved.map(|d| d.pin.clone()).ok_or("PIN_REQUIRED")?,
+        let pin = match user_pin(pin)? {
+            Some(p) => p,
+            None => {
+                let g = self.inner.lock();
+                let saved = device_id
+                    .as_deref()
+                    .and_then(|id| g.settings.device(id))
+                    .or_else(|| g.settings.devices.iter().find(|d| d.last_addr.as_deref().and_then(|a| a.parse::<IpAddr>().ok()) == Some(addr.ip())));
+                saved.map(|d| d.pin.clone()).filter(|p| valid_pin(p)).ok_or("PIN_REQUIRED")?
             }
         };
-        if pin.len() < 4 {
-            return Err("O PIN tem 6 dígitos.".into());
-        }
         self.start(Target { kind: TargetKind::Wifi(addr), pin, device_id }, true);
         Ok(())
     }
 
     pub fn connect_usb(&self, serial: &str, pin: Option<String>) -> Result<(), String> {
-        let pin = {
-            let g = self.inner.lock();
-            match pin.map(|p| normalize_pin(&p)).filter(|p| !p.is_empty()) {
-                Some(p) => p,
-                None => g.settings.device_by_serial(serial).map(|d| d.pin.clone()).ok_or("PIN_REQUIRED")?,
-            }
+        // o serial vai como argumento para o adb: nada de opções ("-x") nem textos enormes
+        if serial.is_empty() || serial.len() > 128 || serial.starts_with('-') || serial.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("Celular não encontrado no cabo. Reconecte o USB.".into());
+        }
+        let pin = match user_pin(pin)? {
+            Some(p) => p,
+            None => self.inner.lock().settings.device_by_serial(serial).map(|d| d.pin.clone()).filter(|p| valid_pin(p)).ok_or("PIN_REQUIRED")?,
         };
         self.prepare_usb(serial)?;
         self.start(Target { kind: TargetKind::Usb(serial.to_string()), pin, device_id: None }, true);
@@ -804,7 +860,7 @@ impl Engine {
             .map(|d| d.list())
             .unwrap_or_default()
             .into_iter()
-            .map(|f| FoundView { saved: g.settings.device(&f.id).is_some(), id: f.id, name: f.name, address: f.addr.ip().to_string(), busy: f.busy })
+            .map(|f| FoundView { saved: g.settings.device(&f.id).is_some(), name: display_text(&f.name, NAME_MAX), id: f.id, address: f.addr.ip().to_string(), busy: f.busy })
             .collect();
         let s = &g.settings;
         let linux_vm = cfg!(target_os = "linux") && s.output_device.as_deref() == Some(LINUX_VIRTUAL_OUTPUT);
@@ -844,7 +900,6 @@ impl Engine {
             linux_virtual_mic: linux_vm,
             vmic_installing: g.vmic_installing,
             update: g.update.clone(),
-            app_version: env!("CARGO_PKG_VERSION").into(),
         }
     }
 
@@ -912,7 +967,8 @@ impl Engine {
         let mut g = self.inner.lock();
         match ev {
             SessionEvent::Connecting => {}
-            SessionEvent::Connected(info) => {
+            SessionEvent::Connected(mut info) => {
+                info.device_name = display_text(&info.device_name, NAME_MAX);
                 let target = g.target.clone();
                 g.attempts = 0;
                 g.connected_since = Some(Instant::now());
@@ -923,7 +979,7 @@ impl Engine {
                     transport: g.conn.transport.clone(),
                     address: g.conn.address.clone(),
                     sample_rate: Some(info.sample_rate),
-                    frame_ms: Some(info.frame_samples as f32 * 1000.0 / info.sample_rate as f32),
+                    frame_ms: (info.sample_rate > 0).then(|| info.frame_samples as f32 * 1000.0 / info.sample_rate as f32),
                     redundancy: info.redundancy,
                     connected_at_ms: Some(self.started.elapsed().as_millis() as u64),
                     ..Default::default()
@@ -953,7 +1009,7 @@ impl Engine {
                     g.conn.phone_notice = None;
                     g.conn.phone_notice_level = 0;
                 } else {
-                    g.conn.phone_notice = Some(text);
+                    g.conn.phone_notice = Some(display_text(&text, MESSAGE_MAX));
                     g.conn.phone_notice_level = level;
                 }
             }
@@ -961,18 +1017,15 @@ impl Engine {
                 let msg = fail_message(reason, retry_after_ms);
                 g.session = None;
                 g.reconnect_at = None;
-                // PIN salvo ficou inválido (usuário gerou outro PIN no celular): esquece
-                if reason == FailReason::BadPin {
-                    if let Some(id) = g.target.as_ref().and_then(|t| t.device_id.clone()) {
-                        g.settings.devices.retain(|d| d.id != id);
-                        g.settings.save(&self.settings_path);
-                    }
-                }
+                // PIN recusado: não apaga o aparelho salvo, porque essa resposta chega antes de o
+                // "celular" provar que conhece o PIN (um falso na rede poderia apagar os pareamentos).
+                // A conexão automática para; ao digitar o PIN novo, o salvo é substituído.
                 g.target = None;
                 g.auto_mode = false;
                 g.conn = ConnView { status: "error".into(), message: Some(msg), ..Default::default() };
             }
             SessionEvent::Disconnected { reason, by_user, fatal } => {
+                let reason = display_text(&reason, MESSAGE_MAX);
                 g.session = None;
                 g.phone = None;
                 let was_connected = g.connected_info.take().is_some();
@@ -1163,4 +1216,36 @@ fn linux_virtual_mic(create: bool) -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 fn linux_virtual_mic(_create: bool) -> Result<(), String> {
     Err("Disponível apenas no Linux".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_network_text() {
+        assert_eq!(display_text("  Moto\u{202E}G84\n\u{0007} ", 64), "MotoG84");
+        assert_eq!(display_text(&"a".repeat(500), 64).len(), 64);
+    }
+
+    #[test]
+    fn validates_user_pin() {
+        assert_eq!(user_pin(None), Ok(None));
+        assert_eq!(user_pin(Some("".into())), Ok(None));
+        assert_eq!(user_pin(Some("482 913".into())), Ok(Some("482913".into())));
+        assert!(user_pin(Some("12".into())).is_err());
+        assert!(user_pin(Some("1".repeat(40))).is_err());
+        assert!(!valid_pin(""));
+    }
+
+    #[test]
+    fn validates_address_and_latency() {
+        assert_eq!(parse_address("192.168.0.14").unwrap(), SocketAddr::from(([192, 168, 0, 14], TCP_PORT)));
+        assert_eq!(parse_address("10.0.0.2:5000").unwrap().port(), 5000);
+        assert!(parse_address("").is_err());
+        assert!(parse_address("1.2.3.4 -x").is_err());
+        assert!(parse_address(&"a".repeat(300)).is_err());
+        assert_eq!(latency_name("ultra"), "ultra");
+        assert_eq!(latency_name("<script>"), "balanced");
+    }
 }

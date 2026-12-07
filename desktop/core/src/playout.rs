@@ -448,17 +448,28 @@ impl Playout {
 
     /// Reinicia para um novo fluxo (nova conexão).
     pub fn reset(&self, fmt: StreamFormat) {
+        // aloca o estado novo (buffers + RNNoise) fora da trava: o callback de áudio
+        // não pode esperar por alocações
+        let (profile, noise) = {
+            let s = self.state.lock();
+            (s.profile, s.voice.mode())
+        };
+        let mut fresh = State::new(fmt, profile);
+        fresh.voice = Voice::new(noise);
         let mut s = self.state.lock();
-        let (gain, muted, profile, out_rate) = (s.gain, s.muted, s.profile, s.out_rate);
-        let monitor = s.monitor.take();
-        let noise = s.voice.mode();
-        *s = State::new(fmt, profile);
-        s.voice = Voice::new(noise);
-        s.gain = gain;
-        s.muted = muted;
-        s.out_rate = out_rate;
-        s.monitor = monitor;
+        fresh.profile = s.profile;
+        fresh.recompute_target();
+        fresh.gain = s.gain;
+        fresh.muted = s.muted;
+        fresh.out_rate = s.out_rate;
+        fresh.monitor = s.monitor.take();
+        if fresh.voice.mode() != s.voice.mode() {
+            // o modo mudou enquanto alocávamos: fica com o processador atual
+            std::mem::swap(&mut fresh.voice, &mut s.voice);
+        }
+        let old = std::mem::replace(&mut *s, fresh);
         drop(s);
+        drop(old);
         for a in [&self.stats.received, &self.stats.concealed, &self.stats.late, &self.stats.duplicates, &self.stats.underruns, &self.stats.dropped] {
             a.store(0, Relaxed);
         }
@@ -483,12 +494,20 @@ impl Playout {
     }
 
     pub fn set_gain_db(&self, db: f32) {
-        self.state.lock().gain = 10f32.powf(db.clamp(-30.0, 30.0) / 20.0);
+        // NaN passaria pelo `clamp` e contaminaria a saída para sempre
+        let db = if db.is_finite() { db.clamp(-30.0, 30.0) } else { 0.0 };
+        self.state.lock().gain = 10f32.powf(db / 20.0);
     }
 
     /// Nível de redução de ruído (vale na hora, sem reconectar).
     pub fn set_noise(&self, mode: NoiseMode) {
-        self.state.lock().voice.set_mode(mode);
+        if self.state.lock().voice.mode() == mode {
+            return;
+        }
+        // cria o RNNoise (alocação) fora da trava e descarta o antigo também fora dela
+        let mut v = Voice::new(mode);
+        std::mem::swap(&mut self.state.lock().voice, &mut v);
+        drop(v);
     }
 
     pub fn noise(&self) -> NoiseMode {
@@ -512,6 +531,11 @@ impl Playout {
 
     /// Callback da placa de som: preenche `out` (intercalado, `channels` canais) na taxa `out_rate`.
     pub fn render(&self, out: &mut [f32], channels: usize, out_rate: u32) {
+        if out_rate == 0 {
+            // passo infinito travaria o reamostrador num laço sem fim
+            out.fill(0.0);
+            return;
+        }
         let ch = channels.max(1);
         let frames = out.len() / ch;
         let mut s = self.state.lock();
@@ -533,7 +557,12 @@ impl Playout {
                 }
                 v
             });
-            let y = soft_clip(x * g);
+            let mut y = soft_clip(x * g);
+            if !y.is_finite() {
+                // nunca deixa NaN/inf chegar à placa nem ficar preso no histórico do interpolador
+                y = 0.0;
+                res = Hermite::default();
+            }
             peak = peak.max(y.abs());
             acc += (y * y) as f64;
             let base = f * ch;
@@ -577,6 +606,10 @@ impl MonitorSink {
     }
 
     pub fn render(&mut self, out: &mut [f32], channels: usize, out_rate: u32) {
+        if out_rate == 0 || self.in_rate == 0 {
+            out.fill(0.0);
+            return;
+        }
         let ch = channels.max(1);
         let frames = out.len() / ch;
         let target = self.in_rate as f64 * 0.03;
@@ -799,5 +832,78 @@ mod tests {
         let mut m = vec![0f32; 960];
         sink.render(&mut m, 2, 48000);
         assert!(m.iter().any(|v| v.abs() > 0.2));
+    }
+
+    #[test]
+    fn nan_gain_and_zero_rate_are_harmless() {
+        let p = Playout::new(FMT, LatencyProfile::Ultra);
+        p.set_gain_db(f32::NAN);
+        for seq in 0..20u32 {
+            p.push(seq, Some(&sine_frame(seq)), true);
+        }
+        let mut out = vec![0f32; N * 6];
+        render_chunks(&p, &mut out, 1, 48000);
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out.iter().any(|v| v.abs() > 0.3), "ganho NaN deveria virar 0 dB");
+        p.set_gain_db(f32::INFINITY);
+        p.render(&mut out, 1, 0);
+        assert!(out.iter().all(|v| *v == 0.0));
+        let (_, mut sink) = MonitorSink::pair(48000);
+        sink.render(&mut out, 1, 0);
+    }
+
+    #[test]
+    fn sequence_wraparound_is_seamless() {
+        let p = Playout::new(FMT, LatencyProfile::Ultra);
+        let start = u32::MAX - 5;
+        for i in 0..20u32 {
+            let seq = start.wrapping_add(i);
+            p.push(seq, Some(&sine_frame(i)), true);
+        }
+        let mut out = vec![0f32; N * 12];
+        render_chunks(&p, &mut out, 1, 48000);
+        assert_eq!(p.stats.concealed.load(Relaxed), 0);
+        assert_eq!(p.stats.late.load(Relaxed), 0);
+    }
+
+    /// Entrada hostil (seq aleatórios, quadros truncados, saltos enormes) nunca pode causar
+    /// pânico nem produzir amostras fora de [-1, 1].
+    #[test]
+    fn hostile_push_patterns() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(99);
+        let p = Playout::new(FMT, LatencyProfile::Ultra);
+        let mut out = vec![0f32; 441 * 2];
+        let frame = sine_frame(1);
+        for _ in 0..3000 {
+            let seq: u32 = match rng.gen_range(0..4) {
+                0 => rng.gen(),
+                1 => rng.gen_range(0..100),
+                2 => u32::MAX - rng.gen_range(0..100),
+                _ => 50,
+            };
+            let len = rng.gen_range(0..=frame.len());
+            let pcm = if rng.gen_bool(0.2) { None } else { Some(&frame[..len]) };
+            p.push(seq, pcm, rng.gen());
+            if rng.gen_bool(0.3) {
+                p.render(&mut out, 2, if rng.gen() { 44100 } else { 48000 });
+                assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn reset_keeps_settings() {
+        let p = Playout::new(FMT, LatencyProfile::Ultra);
+        p.set_noise(NoiseMode::Strong);
+        p.set_muted(true);
+        p.reset(FMT);
+        assert_eq!(p.noise(), NoiseMode::Strong);
+        for seq in 0..20u32 {
+            p.push(seq, Some(&sine_frame(seq)), true);
+        }
+        let mut out = vec![0f32; N * 6];
+        render_chunks(&p, &mut out, 1, 48000);
+        assert!(out.iter().all(|v| *v == 0.0), "mudo deveria sobreviver ao reset");
     }
 }

@@ -1,9 +1,11 @@
 //! Atualização automática pelo próprio app: consulta a última versão publicada no GitHub,
 //! baixa o instalador em segundo plano e, com um clique, instala por cima e reabre o app.
 //!
-//! Segurança: só baixa por HTTPS dos endereços do GitHub, confere o tamanho e, quando o
-//! GitHub informa, o SHA-256 do arquivo antes de executar.
+//! Segurança: só baixa por HTTPS dos endereços do GitHub (inclusive em cada redirecionamento),
+//! exige o SHA-256 informado pela API do GitHub, confere tamanho e hash ao baixar e confere o
+//! hash de novo logo antes de executar, com o arquivo travado contra escrita (Windows).
 
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +16,9 @@ use sha2::{Digest, Sha256};
 pub const REPO: &str = "Davibzf/BezraMic";
 pub const RELEASES_PAGE: &str = "https://github.com/Davibzf/BezraMic/releases/latest";
 const WINDOWS_ASSET: &str = "BezraMic-Windows-Setup.exe";
+/// Limite de sanidade para o instalador (o real tem poucas dezenas de MB).
+const MAX_ASSET_SIZE: u64 = 512 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct Release {
@@ -30,6 +35,19 @@ pub struct Asset {
     /// "sha256:<hex>" (o GitHub informa em versões recentes)
     #[serde(default)]
     pub digest: Option<String>,
+}
+
+impl Asset {
+    /// SHA-256 esperado (64 dígitos hexadecimais, minúsculos), se o GitHub informou um válido.
+    pub fn sha256(&self) -> Option<String> {
+        let d = self.digest.as_deref()?.strip_prefix("sha256:")?;
+        (d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())).then(|| d.to_ascii_lowercase())
+    }
+
+    /// Só instala pelo app se der para verificar o arquivo; senão o app abre a página de download.
+    pub fn installable(&self) -> bool {
+        self.name == WINDOWS_ASSET && self.size > 0 && self.size <= MAX_ASSET_SIZE && self.sha256().is_some() && allowed_host(&self.browser_download_url)
+    }
 }
 
 #[derive(Deserialize)]
@@ -52,6 +70,8 @@ fn agent() -> ureq::Agent {
         .user_agent(concat!("BezraMic/", env!("CARGO_PKG_VERSION")))
         // respeita proxy configurado no sistema (HTTPS_PROXY), comum em empresas
         .try_proxy_from_env(true)
+        // redirecionamentos são seguidos à mão, conferindo o endereço de cada salto
+        .redirects(0)
         .build()
 }
 
@@ -79,76 +99,149 @@ pub fn check() -> Result<Option<Release>, String> {
     if rel.draft || rel.prerelease || !is_newer(&rel.tag_name, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
-    let asset = rel.assets.into_iter().find(|a| a.name == WINDOWS_ASSET);
+    // sem SHA-256 do GitHub não dá para conferir o arquivo: oferece só a página de download
+    let asset = rel.assets.into_iter().find(|a| a.name == WINDOWS_ASSET).filter(Asset::installable);
     let notes = rel.body.unwrap_or_default();
     Ok(Some(Release { version: rel.tag_name.trim_start_matches('v').to_string(), notes: notes.chars().take(600).collect(), asset }))
 }
 
+/// Só HTTPS para `github.com` ou `*.githubusercontent.com`. A autoridade termina no primeiro
+/// `/`, `?` ou `#`; credenciais (`@`), barras invertidas e portas fora do padrão são recusadas.
 fn allowed_host(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    host == "github.com" || host.ends_with(".githubusercontent.com")
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains(['@', '\\']) {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return false,
+        None => authority,
+    }
+    .to_ascii_lowercase();
+    let label_ok = |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    host.split('.').all(label_ok) && (host == "github.com" || host.ends_with(".githubusercontent.com"))
 }
 
-/// Baixa o instalador para a pasta temporária, informando o progresso (0 a 1).
-pub fn download(asset: &Asset, dir: &Path, progress: impl Fn(f32)) -> Result<PathBuf, String> {
-    if !allowed_host(&asset.browser_download_url) {
+/// Segue os redirecionamentos do GitHub (ex.: para `release-assets.githubusercontent.com`)
+/// conferindo, a cada salto, se o destino continua sendo um endereço permitido.
+fn get_following_redirects(url: &str) -> Result<ureq::Response, String> {
+    let agent = agent();
+    let mut url = url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        if !allowed_host(&url) {
+            return Err("download redirecionado para um endereço inesperado".into());
+        }
+        let resp = agent.get(&url).timeout(Duration::from_secs(600)).call().map_err(|e| format!("falha no download: {e}"))?;
+        if !(300..400).contains(&resp.status()) {
+            return Ok(resp);
+        }
+        // o GitHub sempre responde com endereço absoluto; qualquer outra coisa é recusada
+        url = resp.header("Location").ok_or("redirecionamento sem destino")?.trim().to_string();
+    }
+    Err("redirecionamentos demais no download".into())
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// SHA-256 (hex) de tudo o que ainda resta para ler em `r`.
+fn sha256_of(mut r: impl Read) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(to_hex(&hasher.finalize()));
+        }
+        hasher.update(&buf[..n]);
+    }
+}
+
+/// Baixa o instalador para `dir` (pasta só do app, recriada a cada download), informando o
+/// progresso (0 a 1). Devolve o caminho e o SHA-256 conferido.
+pub fn download(asset: &Asset, dir: &Path, progress: impl Fn(f32)) -> Result<(PathBuf, String), String> {
+    let expected = asset.sha256().ok_or("o GitHub não informou o SHA-256 do instalador")?;
+    if !asset.installable() {
         return Err("endereço de download inesperado".into());
     }
+    // começa do zero: apaga instaladores antigos e restos de downloads interrompidos
+    let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let dest = dir.join(&asset.name);
-    let tmp = dir.join(format!("{}.part", asset.name));
-    // o GitHub redireciona para objects.githubusercontent.com; o ureq segue os redirecionamentos
-    let resp = agent()
-        .get(&asset.browser_download_url)
-        .timeout(Duration::from_secs(600))
-        .call()
-        .map_err(|e| format!("falha no download: {e}"))?;
-    if !allowed_host(resp.get_url()) {
-        return Err("download redirecionado para um endereço inesperado".into());
-    }
+    let dest = dir.join(WINDOWS_ASSET);
+    let tmp = dir.join(format!("{WINDOWS_ASSET}.part"));
+    let resp = get_following_redirects(&asset.browser_download_url)?;
     let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut got = 0u64;
     let mut last = -1i32;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("falha no download: {e}"))?;
-        if n == 0 {
-            break;
+    let res: Result<(), String> = (|| {
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("falha no download: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            got += n as u64;
+            if got > asset.size {
+                return Err("o arquivo baixado é maior que o esperado".into());
+            }
+            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            hasher.update(&buf[..n]);
+            let pct = (got as f32 / asset.size.max(1) as f32 * 100.0) as i32;
+            if pct != last {
+                last = pct;
+                progress((pct as f32 / 100.0).min(1.0));
+            }
         }
-        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        hasher.update(&buf[..n]);
-        got += n as u64;
-        let pct = (got as f32 / asset.size.max(1) as f32 * 100.0) as i32;
-        if pct != last {
-            last = pct;
-            progress((pct as f32 / 100.0).min(1.0));
+        file.flush().map_err(|e| e.to_string())?;
+        if got != asset.size {
+            return Err(format!("download incompleto ({got} de {} bytes)", asset.size));
         }
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    drop(file);
-    if got != asset.size {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("download incompleto ({got} de {} bytes)", asset.size));
-    }
-    if let Some(d) = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
-        let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if !hex.eq_ignore_ascii_case(d) {
-            let _ = std::fs::remove_file(&tmp);
+        if to_hex(&hasher.finalize()) != expected {
             return Err("o arquivo baixado não confere (SHA-256 diferente)".into());
         }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     let _ = std::fs::remove_file(&dest);
     std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-    Ok(dest)
+    Ok((dest, expected))
+}
+
+/// Abre o instalador impedindo que outro processo o altere ou substitua enquanto o handle
+/// estiver aberto (no Windows, compartilhamento só de leitura) e confere o SHA-256 de novo:
+/// o arquivo pode ter ficado horas na pasta entre o download e o clique em "Atualizar".
+fn open_verified(path: &Path, sha256: &str) -> Result<File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        opts.share_mode(FILE_SHARE_READ);
+    }
+    let file = opts.open(path).map_err(|e| format!("não consegui abrir o instalador: {e}"))?;
+    let got = sha256_of(&file).map_err(|e| format!("não consegui ler o instalador: {e}"))?;
+    if !got.eq_ignore_ascii_case(sha256) {
+        return Err("o instalador foi alterado depois do download. Por segurança, não executei.".into());
+    }
+    Ok(file)
 }
 
 /// Executa o instalador em modo passivo (só a barra de progresso), por cima da versão atual,
 /// e reabre o app ao terminar. Quem chama deve fechar o app logo em seguida.
 #[cfg(windows)]
-pub fn launch_installer(path: &Path) -> Result<(), String> {
+pub fn launch_installer(path: &Path, sha256: &str) -> Result<(), String> {
+    // o handle fica aberto até o processo começar: ninguém troca o arquivo entre a
+    // conferência e a execução
+    let _lock = open_verified(path, sha256)?;
     std::process::Command::new(path)
         .args(["/P", "/R", "/UPDATE"])
         .spawn()
@@ -157,7 +250,8 @@ pub fn launch_installer(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn launch_installer(_path: &Path) -> Result<(), String> {
+pub fn launch_installer(path: &Path, sha256: &str) -> Result<(), String> {
+    open_verified(path, sha256)?;
     Err("atualização automática disponível só no Windows".into())
 }
 
@@ -183,6 +277,50 @@ mod tests {
         assert!(!allowed_host("http://github.com/x"));
         assert!(!allowed_host("https://github.com.evil.com/x"));
         assert!(!allowed_host("https://evilgithubusercontent.com/x"));
+        assert!(!allowed_host("https://user@evil.com/x"));
+        assert!(!allowed_host("https://github.com@evil.com/x"));
+        assert!(!allowed_host("https://evil.com#.githubusercontent.com"));
+        assert!(!allowed_host("https://evil.com?.githubusercontent.com"));
+        assert!(!allowed_host("https://evil.com\\.githubusercontent.com/x"));
+        assert!(!allowed_host("https://github.com:8443/x"));
+        assert!(!allowed_host("/relative/path"));
+        assert!(allowed_host("https://GitHub.com:443/x"));
+    }
+
+    fn asset(digest: Option<&str>) -> Asset {
+        Asset {
+            name: WINDOWS_ASSET.into(),
+            size: 10,
+            browser_download_url: "https://github.com/Davibzf/BezraMic/releases/download/v1/BezraMic-Windows-Setup.exe".into(),
+            digest: digest.map(String::from),
+        }
+    }
+
+    #[test]
+    fn requires_valid_digest() {
+        let hex = "AB".repeat(32);
+        assert_eq!(asset(Some(&format!("sha256:{hex}"))).sha256(), Some("ab".repeat(32)));
+        assert!(asset(Some(&format!("sha256:{hex}"))).installable());
+        assert!(!asset(None).installable());
+        assert!(!asset(Some("sha256:1234")).installable());
+        assert!(!asset(Some(&format!("sha512:{hex}"))).installable());
+        assert!(!asset(Some(&format!("sha256:{}", "zz".repeat(32)))).installable());
+        let mut a = asset(Some(&format!("sha256:{hex}")));
+        a.browser_download_url = "https://evil.com/x.exe".into();
+        assert!(!a.installable());
+    }
+
+    #[test]
+    fn reverifies_before_running() {
+        let dir = std::env::temp_dir().join(format!("bzmic-verify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.exe");
+        std::fs::write(&p, b"abc").unwrap();
+        let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(open_verified(&p, good).is_ok());
+        std::fs::write(&p, b"abd").unwrap();
+        assert!(open_verified(&p, good).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -199,7 +337,7 @@ mod live {
         let asset: super::Asset = serde_json::from_value(a.clone()).unwrap();
         println!("digest: {:?}", asset.digest);
         let dir = std::env::temp_dir().join("bzmic-upd-test");
-        let p = super::download(&asset, &dir, |_| {}).unwrap();
+        let (p, _) = super::download(&asset, &dir, |_| {}).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().len(), asset.size);
         let _ = std::fs::remove_dir_all(dir);
     }

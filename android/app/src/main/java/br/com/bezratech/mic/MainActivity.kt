@@ -92,7 +92,8 @@ class MainActivity : ComponentActivity() {
                             startUpdate = { Updater.start(this) },
                             allowUpdates = { Updater.openPermission(this) },
                             openDownloadPage = {
-                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Davibzf/BezraMic/releases/latest/download/BezraMic-Android.apk")))
+                                // sem navegador instalado, startActivity lança ActivityNotFoundException
+                                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Davibzf/BezraMic/releases/latest/download/BezraMic-Android.apk"))) }
                             },
                         ),
                         update,

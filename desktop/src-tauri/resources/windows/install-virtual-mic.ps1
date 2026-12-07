@@ -8,6 +8,8 @@
 # SETUP_NOT_FOUND | CANCELLED | NOT_DETECTED <código> | ERROR <mensagem>
 
 $ErrorActionPreference = 'Stop'
+$tmp = $null
+$lock = $null
 $ProgressPreference = 'SilentlyContinue' # a barra de progresso deixa o download muito lento no PS 5.1
 
 function Test-Cable {
@@ -20,7 +22,8 @@ function Test-Cable {
 try {
     if (Test-Cable) { Write-Output 'ALREADY'; exit 0 }
 
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    # garante TLS 1.2 sem desligar o que o sistema já permite (ex.: TLS 1.3)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $tmp = Join-Path $env:TEMP ('bezramic-vbcable-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     $zip = Join-Path $tmp 'vbcable.zip'
@@ -54,9 +57,18 @@ try {
     $setup = Get-ChildItem -Path $tmp -Recurse -Filter $name | Select-Object -First 1
     if (-not $setup) { Write-Output 'SETUP_NOT_FOUND'; exit 3 }
 
-    # 3) só executa se for o instalador assinado pela VB-Audio
+    # 3) só executa se for o instalador assinado pela VB-Audio. O arquivo fica aberto só para
+    #    leitura (sem permitir escrita/exclusão por outros processos) da conferência até o fim da
+    #    instalação, para não ser trocado no meio do caminho.
+    $lock = [IO.File]::Open($setup.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     $sig = Get-AuthenticodeSignature -FilePath $setup.FullName
-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'VB-Audio|Burel') {
+    $signer = $null
+    if ($sig.SignerCertificate) {
+        # nome comum (CN) exato do certificado, não um trecho qualquer do "Subject"
+        $signer = $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    }
+    $publishers = @('Vincent Burel', 'VB-Audio Software', 'VB-AUDIO Software')
+    if ($sig.Status -ne 'Valid' -or -not ($publishers -contains $signer)) {
         Write-Output 'BAD_SIGNATURE'; exit 4
     }
 
@@ -65,6 +77,8 @@ try {
         $p = Start-Process -FilePath $setup.FullName -ArgumentList '-i', '-h' -WorkingDirectory $setup.DirectoryName -Verb RunAs -Wait -PassThru
     } catch {
         Write-Output 'CANCELLED'; exit 5
+    } finally {
+        $lock.Dispose(); $lock = $null
     }
 
     # o Windows leva alguns segundos para registrar o dispositivo novo
@@ -76,5 +90,6 @@ try {
 } catch {
     Write-Output ("ERROR " + $_.Exception.Message); exit 9
 } finally {
+    if ($lock) { $lock.Dispose() }
     if ($tmp -and (Test-Path $tmp)) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 }

@@ -1,0 +1,54 @@
+package br.com.bezratech.mic.net
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AuthLimiterTest {
+    private var now = 1_000_000L
+    private val limiter = AuthLimiter { now }
+
+    private fun fail() = limiter.attempt { false }
+
+    @Test fun locksAfterFiveFailuresAndDoesNotVerifyWhileLocked() {
+        repeat(4) { assertEquals(AuthLimiter.Result.BadPin, fail()) }
+        assertEquals(AuthLimiter.Result.Locked(30_000, justLocked = true), fail())
+        var verified = false
+        now += 29_000
+        val r = limiter.attempt { verified = true; true }
+        assertTrue(r is AuthLimiter.Result.Locked && !r.justLocked && r.retryAfterMs == 1_000L)
+        assertFalse("durante o bloqueio o PIN nem é conferido", verified)
+        now += 1_000
+        assertEquals(AuthLimiter.Result.Ok, limiter.attempt { true })
+    }
+
+    @Test fun lockEscalatesAndResetsOnSuccess() {
+        repeat(5) { fail() }
+        now += 30_000
+        repeat(4) { fail() }
+        assertEquals(AuthLimiter.Result.Locked(60_000, justLocked = true), fail())
+        now += 60_000
+        repeat(4) { fail() }
+        assertEquals(AuthLimiter.Result.Locked(120_000, justLocked = true), fail())
+        now += 120_000
+        assertEquals(AuthLimiter.Result.Ok, limiter.attempt { true })
+        repeat(4) { fail() }
+        assertEquals(AuthLimiter.Result.Locked(30_000, justLocked = true), fail())
+    }
+
+    @Test fun escalationIsCapped() {
+        repeat(20) {
+            repeat(4) { fail() }
+            val r = fail() as AuthLimiter.Result.Locked
+            assertTrue(r.retryAfterMs <= AuthLimiter.MAX_LOCK_MS)
+            now += r.retryAfterMs
+        }
+    }
+
+    @Test fun oldFailuresExpire() {
+        repeat(4) { fail() }
+        now += 61_000
+        assertEquals(AuthLimiter.Result.BadPin, fail())
+    }
+}

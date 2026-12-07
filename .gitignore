@@ -3,3 +3,4 @@ dist/
 *.log
 *.jks
 *.keystore
+android/.kotlin/

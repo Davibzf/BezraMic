@@ -14,10 +14,13 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::protocol::{device_id_hex, discovery_query, parse_discovery_reply, DISCOVERY_PORT};
+use crate::protocol::{device_id_hex, discovery_query, parse_discovery_reply, sanitize_text, DiscoveryReply, DISCOVERY_PORT};
 
 const QUERY_EVERY: Duration = Duration::from_millis(1500);
 const EXPIRE_AFTER: Duration = Duration::from_secs(6);
+/// Limite de aparelhos na lista: respostas forjadas com ids aleatórios não podem fazer a
+/// tabela crescer sem fim.
+const MAX_DEVICES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct FoundDevice {
@@ -86,13 +89,13 @@ fn broadcast_targets() -> Vec<SocketAddr> {
 
 fn run(sock: UdpSocket, stop: &AtomicBool, found: &Mutex<HashMap<String, FoundDevice>>) {
     let q = discovery_query();
-    let mut last = Instant::now() - QUERY_EVERY;
+    let mut last: Option<Instant> = None;
     let mut targets = Vec::new();
     let mut buf = [0u8; 512];
     let mut rounds = 0u32;
     while !stop.load(Relaxed) {
-        if last.elapsed() >= QUERY_EVERY {
-            last = Instant::now();
+        if last.is_none_or(|t| t.elapsed() >= QUERY_EVERY) {
+            last = Some(Instant::now());
             if rounds.is_multiple_of(10) {
                 targets = broadcast_targets(); // interfaces mudam (Wi-Fi trocou, ancoragem USB)
             }
@@ -103,13 +106,89 @@ fn run(sock: UdpSocket, stop: &AtomicBool, found: &Mutex<HashMap<String, FoundDe
         }
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             if let Some(r) = parse_discovery_reply(&buf[..n]) {
-                let id = device_id_hex(&r.device_id);
-                let addr = SocketAddr::new(from.ip(), r.tcp_port);
-                found.lock().insert(
-                    id.clone(),
-                    FoundDevice { id, name: r.name, addr, busy: r.busy, last_seen: Instant::now() },
-                );
+                record(&mut found.lock(), from, r, Instant::now());
             }
         }
+    }
+}
+
+/// Registra uma resposta de descoberta.
+///
+/// A descoberta não é autenticada: qualquer um na rede pode responder em nome de um `device_id`
+/// conhecido para atrair o PC (e o PIN salvo) para outro endereço. Para dificultar isso, um
+/// aparelho já visto continua no endereço original enquanto estiver respondendo; um endereço
+/// novo só assume quando o antigo some ([`EXPIRE_AFTER`]) — o caso normal de troca de IP.
+fn record(map: &mut HashMap<String, FoundDevice>, from: SocketAddr, r: DiscoveryReply, now: Instant) {
+    // o app responde pela própria porta de descoberta; porta TCP 0 é inválida
+    if from.port() != DISCOVERY_PORT || r.tcp_port == 0 {
+        return;
+    }
+    let id = device_id_hex(&r.device_id);
+    let addr = SocketAddr::new(from.ip(), r.tcp_port);
+    let name = sanitize_text(&r.name);
+    if let Some(d) = map.get_mut(&id) {
+        let alive = now.saturating_duration_since(d.last_seen) < EXPIRE_AFTER;
+        if alive && d.addr != addr {
+            log::warn!("descoberta: {id} respondeu de {addr}, mas já está ativo em {}; ignorando", d.addr);
+            return;
+        }
+        *d = FoundDevice { id, name, addr, busy: r.busy, last_seen: now };
+        return;
+    }
+    if map.len() >= MAX_DEVICES {
+        map.retain(|_, d| now.saturating_duration_since(d.last_seen) < EXPIRE_AFTER);
+        if map.len() >= MAX_DEVICES {
+            return;
+        }
+    }
+    map.insert(id.clone(), FoundDevice { id, name, addr, busy: r.busy, last_seen: now });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(id: u8, port: u16, name: &str) -> DiscoveryReply {
+        DiscoveryReply { version: 1, tcp_port: port, busy: false, device_id: [id; 8], name: name.into() }
+    }
+
+    fn from(ip: &str) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), DISCOVERY_PORT)
+    }
+
+    #[test]
+    fn live_device_cannot_be_hijacked_but_ip_change_works() {
+        let mut m = HashMap::new();
+        let t0 = Instant::now();
+        record(&mut m, from("192.168.0.10"), reply(1, 48650, "Pixel"), t0);
+        // impostor com o mesmo id enquanto o aparelho real está ativo
+        record(&mut m, from("192.168.0.66"), reply(1, 48650, "Pixel"), t0 + Duration::from_secs(1));
+        assert_eq!(m[&device_id_hex(&[1; 8])].addr, "192.168.0.10:48650".parse().unwrap());
+        // aparelho real some; novo IP assume depois que o antigo expira
+        record(&mut m, from("192.168.0.20"), reply(1, 48650, "Pixel"), t0 + EXPIRE_AFTER + Duration::from_secs(1));
+        assert_eq!(m[&device_id_hex(&[1; 8])].addr, "192.168.0.20:48650".parse().unwrap());
+    }
+
+    #[test]
+    fn rejects_bad_source_port_zero_tcp_and_floods() {
+        let mut m = HashMap::new();
+        let t0 = Instant::now();
+        record(&mut m, SocketAddr::new("10.0.0.1".parse().unwrap(), 9999), reply(1, 48650, "x"), t0);
+        record(&mut m, from("10.0.0.1"), reply(2, 0, "x"), t0);
+        assert!(m.is_empty());
+        for i in 0..=255u8 {
+            let mut r = reply(0, 48650, "spam");
+            r.device_id[0] = i;
+            r.device_id[1] = i.wrapping_mul(7);
+            record(&mut m, from("10.0.0.2"), r, t0);
+        }
+        assert_eq!(m.len(), MAX_DEVICES);
+    }
+
+    #[test]
+    fn names_are_sanitized() {
+        let mut m = HashMap::new();
+        record(&mut m, from("10.0.0.3"), reply(3, 48650, "Pixel\n\u{202E}evil"), Instant::now());
+        assert_eq!(m[&device_id_hex(&[3; 8])].name, "Pixelevil");
     }
 }

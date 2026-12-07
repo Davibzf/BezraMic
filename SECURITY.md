@@ -1,0 +1,62 @@
+# Segurança
+
+## Versões com suporte
+
+Só a versão mais recente recebe correções. Os apps do PC e do Android se atualizam sozinhos a partir da
+[última Release](https://github.com/Davibzf/BezraMic/releases/latest); mantenha a atualização automática ligada.
+
+| Versão | Suporte |
+|---|---|
+| 1.1.x | sim |
+| < 1.1 | não (atualize) |
+
+## Como relatar uma falha
+
+**Não abra uma issue pública** para falhas de segurança.
+
+1. Use o relato privado do GitHub: aba **Security → Report a vulnerability**
+   ([abrir formulário](https://github.com/Davibzf/BezraMic/security/advisories/new)).
+2. Se não conseguir usar o GitHub, fale com a Bezratech pelo site [bezratech.com.br](https://www.bezratech.com.br)
+   e peça um canal privado.
+
+Inclua, se puder: versão do app (PC e celular), sistema, passos para reproduzir, impacto esperado e uma prova de
+conceito. Respondemos em até 7 dias e combinamos com você a data de divulgação depois da correção. Quem relatar
+de forma responsável recebe o crédito nas notas da versão, se quiser.
+
+## Modelo de ameaças
+
+O Bezra Mic foi feito para uso em **redes de confiança** (casa, escritório) ou pelo **cabo USB**.
+
+### O que é protegido
+
+* **Pareamento por PIN:** o PIN de 6 dígitos nunca trafega. Os dois lados se autenticam por desafio-resposta
+  HMAC-SHA256 com nonces aleatórios de 16 bytes (detalhes em [`docs/PROTOCOL.md`](docs/PROTOCOL.md)). O PC recusa
+  um "celular" que não comprove o PIN, e o celular recusa um PC que não o comprove.
+* **Força bruta online:** após 5 PINs errados em 60 s, o celular bloqueia novas tentativas por pelo menos 30 s,
+  valendo para todas as conexões ao mesmo tempo.
+* **Microfone:** o app do Android só abre o microfone enquanto está transmitindo, com notificação visível.
+* **Atualizações:** só são baixadas por HTTPS do GitHub. O PC confere tamanho e SHA-256 do instalador; o Android
+  confere SHA-256 e se o APK novo tem a mesma assinatura do app instalado. Cada Release traz também um
+  `SHA256SUMS.txt` para conferir os downloads à mão (`sha256sum -c SHA256SUMS.txt`).
+* **Microfone virtual no Windows:** o VB-CABLE é baixado do site oficial da VB-Audio e a assinatura digital do
+  driver é conferida antes da instalação.
+* **Build:** os instaladores são gerados pelo GitHub Actions a partir do código público, com ações fixadas por SHA
+  e token de escrita só no passo que publica a Release.
+
+### Limites conhecidos (não são falhas)
+
+* **O áudio não é cifrado.** Na rede Wi-Fi, quem estiver na mesma rede pode capturar os pacotes e ouvir a
+  transmissão. Use redes de confiança ou o cabo USB; evite Wi-Fi público.
+* **PIN contra ataque offline:** quem gravar o handshake na mesma rede pode testar os 10⁶ PINs possíveis offline.
+  O PIN impede conexões não autorizadas, mas não substitui uma rede segura.
+* **Descoberta na rede:** o celular responde ao broadcast de descoberta com o nome do aparelho, visível para a rede local.
+* **Instaladores sem certificado pago:** o Windows (SmartScreen) e o Android (Play Protect) mostram avisos. Baixe só
+  da página oficial [bezramic.vercel.app](https://bezramic.vercel.app) ou das Releases do GitHub e, se quiser,
+  confira o `SHA256SUMS.txt`.
+* **Depuração USB:** a conexão por cabo usa o ADB, que exige a *Depuração USB* ligada. Desligue-a quando não estiver usando.
+
+### Fora do escopo
+
+* Ataques que exigem acesso físico ou de administrador ao PC ou ao celular desbloqueado.
+* Falhas no VB-CABLE, BlackHole, ADB ou no sistema operacional (relate ao fabricante).
+* Ataques de negação de serviço na rede local (ex.: inundar as portas UDP/TCP 48650–48651).

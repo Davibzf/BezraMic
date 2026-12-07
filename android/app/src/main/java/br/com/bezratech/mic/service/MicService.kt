@@ -1,5 +1,6 @@
 package br.com.bezratech.mic.service
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -67,10 +68,19 @@ class MicService : Service(), MicServer.Listener {
         if (server != null) return START_NOT_STICKY
         MicState.init(this)
         createChannel()
-        ServiceCompat.startForeground(
-            this, NOTIF_ID, buildNotification(),
-            if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
-        )
+        try {
+            ServiceCompat.startForeground(
+                this, NOTIF_ID, buildNotification(),
+                if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
+            )
+        } catch (e: Exception) {
+            // Android 14+: sem a permissão de microfone, ou iniciado com o app em segundo plano,
+            // o sistema recusa o serviço de microfone (SecurityException). Mostra o motivo em vez de fechar.
+            Log.w("BezraMic", "startForeground recusado", e)
+            MicState.update { it.copy(phase = Phase.OFF, error = "O Android não deixou ligar o microfone agora. Abra o app e tente de novo.") }
+            stopSelf()
+            return START_NOT_STICKY
+        }
         acquireLocks()
         lastSettings = MicState.settings.value
         val s = MicServer(
@@ -81,8 +91,9 @@ class MicService : Service(), MicServer.Listener {
             listener = this,
         )
         server = s
-        s.start()
+        // antes de start(): se a porta estiver ocupada, onServerError grava o erro por cima
         MicState.update { it.copy(phase = Phase.LISTENING, error = null) }
+        s.start()
         refreshAddresses()
         watchNetwork()
         main.post(ticker)
@@ -91,7 +102,15 @@ class MicService : Service(), MicServer.Listener {
 
     // ------------------------------------------------------------- servidor
 
-    override fun onClientConnected(session: ClientSession) {
+    // Os avisos do servidor chegam nas threads de rede: tudo que mexe no estado do serviço
+    // (captura, sessão, notificação) roda na thread principal, na ordem em que chegou.
+    override fun onClientConnected(session: ClientSession) { main.post { clientConnected(session) } }
+
+    override fun onClientDisconnected(reason: String) { main.post { clientDisconnected(reason) } }
+
+    private fun clientConnected(session: ClientSession) {
+        // o serviço parou (ou a sessão já caiu) enquanto o aviso estava na fila
+        if (server == null || session.closed) return
         this.session = session
         streamStart = System.currentTimeMillis()
         // Nada aqui pode derrubar a conexão: qualquer erro vira um aviso na tela do PC.
@@ -144,7 +163,7 @@ class MicService : Service(), MicServer.Listener {
         packageManager.getPackageInfo(packageName, 0).versionName
     }.getOrNull() ?: "?"
 
-    override fun onClientDisconnected(reason: String) {
+    private fun clientDisconnected(reason: String) {
         capture?.stop()
         capture = null
         session = null
@@ -165,6 +184,7 @@ class MicService : Service(), MicServer.Listener {
     override fun onMuteRequested(muted: Boolean) = main.post { setMuted(muted) }.let { }
 
     override fun onAuthFailed(lockedSeconds: Int) {
+        Log.w("BezraMic", if (lockedSeconds > 0) "PIN errado: bloqueado por $lockedSeconds s" else "PIN errado")
         MicState.update {
             it.copy(
                 lockedSeconds = lockedSeconds,
@@ -227,6 +247,8 @@ class MicService : Service(), MicServer.Listener {
                 MicState.update { it.copy(lockedSeconds = it.lockedSeconds - 1) }
             }
             if (tick % 5 == 0) refreshAddresses()
+            // PIN novo ou IP mudou: a notificação acompanha
+            if (notificationKey() != shownKey) updateNotification()
             main.postDelayed(this, 1000)
         }
     }
@@ -260,6 +282,9 @@ class MicService : Service(), MicServer.Listener {
         runCatching { cm.registerDefaultNetworkCallback(cb); netCallback = cb }
     }
 
+    // Sem timeout de propósito: o servidor precisa responder com a tela apagada enquanto o serviço
+    // estiver ligado; os travamentos são soltos em shutdown() (Parar, erro ou onDestroy).
+    @SuppressLint("WakelockTimeout")
     private fun acquireLocks() {
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         @Suppress("DEPRECATION")
@@ -305,8 +330,12 @@ class MicService : Service(), MicServer.Listener {
         )
     }
 
+    private var shownKey: Any? = null
+    private fun notificationKey(): Any = MicState.ui.value.let { listOf(it.pin, it.addresses.firstOrNull()) }
+
     private fun buildNotification(): Notification {
         val ui = MicState.ui.value
+        shownKey = notificationKey()
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         fun action(a: String, code: Int) = PendingIntent.getService(this, code, Intent(this, MicService::class.java).setAction(a), PendingIntent.FLAG_IMMUTABLE)
         val (title, text) = when {
@@ -314,8 +343,18 @@ class MicService : Service(), MicServer.Listener {
             ui.phase == Phase.STREAMING -> "Transmitindo para ${ui.clientName}" to "${ui.transport} · 48 kHz"
             else -> "Pronto para conectar" to (ui.addresses.firstOrNull()?.let { "IP ${it.address} · PIN ${ui.pin}" } ?: "PIN ${ui.pin}")
         }
+        // Na tela de bloqueio aparece só a versão pública, sem PIN nem IP: quem pega o celular
+        // bloqueado não descobre o PIN pela notificação.
+        val public = NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_mic)
+            .setColor(ContextCompat.getColor(this, R.color.coral))
+            .setContentTitle(if (ui.phase == Phase.STREAMING) title else "Bezra Mic ativo")
+            .setSilent(true)
+            .build()
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_mic)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(public)
             .setColor(ContextCompat.getColor(this, R.color.coral))
             .setContentTitle(title)
             .setContentText(text)

@@ -1,0 +1,12 @@
+# Mantém as ações do GitHub (fixadas por SHA no build.yml) atualizadas, com um PR por semana.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "CI"

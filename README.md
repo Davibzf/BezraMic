@@ -7,7 +7,7 @@
 <p align="center"><sub>Bezratech · Software · IA · Cibersegurança</sub></p>
 
 <p align="center">
-  <a href="https://davibzf.github.io/BezraMic/"><b>Baixar e instalar →</b></a>
+  <a href="https://bezramic.vercel.app"><b>Baixar e instalar →</b></a> · <a href="CHANGELOG.md">Novidades</a> · <a href="SECURITY.md">Segurança</a>
 </p>
 
 ---
@@ -23,6 +23,10 @@ Dois apps que trabalham juntos:
 
 O celular captura a voz e transmite ao vivo para o PC; o PC entrega o áudio a um **microfone virtual**, que
 aparece em qualquer app (Discord, OBS, Meet, Zoom, WhatsApp Desktop, jogos…) como um microfone comum.
+
+**Destaques:** áudio de 48 kHz sem compressão · Wi-Fi ou cabo USB · **redução de ruído por IA** com 4 níveis ·
+**atualização automática** pelo próprio app · microfone virtual **VB-CABLE instalado automaticamente** no Windows ·
+pareamento seguro por PIN. Tudo grátis em **https://bezramic.vercel.app**.
 
 ## Como usar
 
@@ -106,7 +110,8 @@ bloqueio contra força bruta do PIN.
 
 O PIN nunca trafega: os dois lados se autenticam por desafio-resposta HMAC-SHA256 e o PC recusa um
 “celular” que não comprove o PIN. Após 5 PINs errados o celular bloqueia por 30 s. O áudio **não é cifrado**:
-use em redes de confiança ou pelo cabo. Detalhes em [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+use em redes de confiança ou pelo cabo. Detalhes em [`docs/PROTOCOL.md`](docs/PROTOCOL.md); modelo de ameaças e
+como relatar falhas em [`SECURITY.md`](SECURITY.md) (não abra issue pública para falhas de segurança).
 
 ## Instaladores
 
@@ -118,9 +123,20 @@ O GitHub Actions (`.github/workflows/build.yml`) gera tudo a cada push:
 | `BezraMic-Android.apk` | Android |
 | `BezraMic-Linux.deb` / `BezraMic-Linux.AppImage` | Linux |
 | `BezraMic-macOS.dmg` | macOS (beta, universal) |
+| `SHA256SUMS.txt` | somas SHA-256 de todos os arquivos (`sha256sum -c SHA256SUMS.txt`) |
 
-Quando a versão em `desktop/src-tauri/tauri.conf.json` ainda não tem Release, o envio para `main` publica uma (`v<versão>`) com esses nomes fixos. Para lançar uma nova, suba a versão ali (e `versionName` no Android) e envie. O site aponta
-para `releases/latest/download/<arquivo>`, então cada nova versão já aparece nele sem mudar nada.
+Quando a versão em `desktop/src-tauri/tauri.conf.json` ainda não tem Release, o envio para `main` publica uma
+(`v<versão>`) com esses nomes fixos. Para lançar uma nova:
+
+1. suba a versão em `tauri.conf.json` (e `versionName`/`versionCode` no Android);
+2. em [`CHANGELOG.md`](CHANGELOG.md), troque `[Não lançado]` por `[X.Y.Z] - AAAA-MM-DD`: essa seção vira as notas da Release;
+3. envie para `main`.
+
+A Release só fica pública depois que todos os arquivos foram enviados. O site aponta para
+`releases/latest/download/<arquivo>`, então cada nova versão já aparece nele sem mudar nada.
+
+O workflow segue boas práticas de cadeia de suprimentos: ações fixadas por SHA (atualizadas pelo Dependabot),
+token só de leitura exceto no job de publicação, checkout sem credenciais e o keystore apagado após o build.
 
 ## Site
 

@@ -13,9 +13,11 @@ import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.security.SecureRandom
-import java.util.ArrayDeque
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /**
@@ -47,13 +49,20 @@ class MicServer(
     private val threads = mutableListOf<Thread>()
     private val rnd = SecureRandom()
 
-    // proteção contra força bruta do PIN
-    private val failures = ArrayDeque<Long>()
-    @Volatile private var lockedUntil = 0L
+    // proteção contra força bruta do PIN (vale para todas as conexões)
+    private val limiter = AuthLimiter()
+
+    // Antes do PIN, ninguém é confiável: poucas conexões pendentes ao mesmo tempo e prazo
+    // total para concluir o AUTH (o soTimeout vale por leitura: sem isso, quem manda um byte
+    // a cada 4 s seguraria uma thread para sempre).
+    private val handshakes = Semaphore(MAX_PENDING_HANDSHAKES)
+    private var watchdog: ScheduledExecutorService? = null
 
     fun start() {
         if (running) return
         running = true
+        watchdog = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "bzmic-watchdog").apply { isDaemon = true } }
+            .apply { removeOnCancelPolicy = true }
         try {
             server = ServerSocket().apply {
                 reuseAddress = true
@@ -71,7 +80,6 @@ class MicServer(
                 bind(InetSocketAddress(Protocol.DISCOVERY_PORT))
             }
         } catch (e: Exception) {
-            running = false
             stop()
             listener.onServerError("Porta ${Protocol.TCP_PORT} ocupada: feche outros apps de microfone. (${e.message})")
             return
@@ -83,17 +91,19 @@ class MicServer(
 
     fun stop() {
         running = false
-        active?.close("O celular parou a transmissão", Protocol.BYE_STOPPED)
+        synchronized(this) { active }?.close("O celular parou a transmissão", Protocol.BYE_STOPPED)
         runCatching { server?.close() }
         runCatching { udp?.close() }
         runCatching { discovery?.close() }
+        watchdog?.shutdownNow()
         val ts = synchronized(threads) { threads.toList().also { threads.clear() } }
         ts.forEach { runCatching { it.join(300) } }
     }
 
     private fun spawn(name: String, keep: Boolean = true, body: () -> Unit) {
         val t = Thread({
-            try { body() } catch (e: Exception) { if (running) Log.w("BezraMic", "$name: ${e.message}") }
+            // Throwable: um erro inesperado numa thread de rede não pode derrubar o app inteiro
+            try { body() } catch (e: Throwable) { if (running) Log.w("BezraMic", "$name: ${e.message}") }
         }, name).apply { isDaemon = true }
         if (keep) synchronized(threads) { threads += t }
         t.start()
@@ -108,7 +118,8 @@ class MicServer(
         while (running) {
             pkt.length = buf.size
             try { sock.receive(pkt) } catch (e: SocketException) { break }
-            if (Protocol.startsWith(buf, pkt.length, Protocol.DISCOVER_QUERY)) {
+            // só responde à rede local: a resposta é maior que a pergunta (evita virar refletor)
+            if (Protocol.startsWith(buf, pkt.length, Protocol.DISCOVER_QUERY) && Protocol.isAllowedPeer(pkt.address)) {
                 val reply = Protocol.discoveryReply(deviceId, name(), active != null)
                 runCatching { sock.send(DatagramPacket(reply, reply.size, pkt.socketAddress)) }
             }
@@ -139,46 +150,57 @@ class MicServer(
         val ss = server ?: return
         while (running) {
             val sock = try { ss.accept() } catch (e: SocketException) { break }
+            if (!Protocol.isAllowedPeer(sock.inetAddress) || !handshakes.tryAcquire()) {
+                runCatching { sock.close() }
+                continue
+            }
             spawn("bzmic-client", keep = false) { handle(sock) }
         }
     }
 
     private fun handle(sock: Socket) {
-        sock.tcpNoDelay = true
-        sock.soTimeout = 5000
-        sock.trafficClass = 0xB8
-        val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 4096))
-        val out = sock.getOutputStream()
-        val header = ByteArray(4)
-        val buf = ByteArray(1024)
+        var permit = true
+        fun releasePermit() { if (permit) { permit = false; handshakes.release() } }
+        val deadline = runCatching {
+            watchdog?.schedule({ runCatching { sock.close() } }, HANDSHAKE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        }.getOrNull()
+        if (deadline == null) { runCatching { sock.close() }; releasePermit(); return }
         try {
+            sock.tcpNoDelay = true
+            sock.soTimeout = 5000
+            sock.trafficClass = 0xB8
+            val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 4096))
+            val out = sock.getOutputStream()
+            val header = ByteArray(4)
+            val buf = ByteArray(1024)
             val nonceS = ByteArray(Protocol.NONCE_LEN).also { rnd.nextBytes(it) }
             out.write(Protocol.hello(deviceId, nonceS, name()))
             out.flush()
-            val (frame, len) = Protocol.readFrame(input, header, buf)
+            val (frame, len) = Protocol.readFrame(input, header, buf, Protocol.MAX_AUTH_FRAME)
             if ((frame[0].toInt() and 0xFF) != Protocol.AUTH) { sock.close(); return }
             val auth = Protocol.parseAuth(frame, len)
 
             if (auth.version != Protocol.VERSION) {
                 out.write(Protocol.authFail(Protocol.FAIL_VERSION, 0)); sock.close(); return
             }
-            val now = System.currentTimeMillis()
-            if (now < lockedUntil) {
-                out.write(Protocol.authFail(Protocol.FAIL_LOCKED, (lockedUntil - now).toInt())); sock.close(); return
-            }
             val currentPin = pin()
-            if (!Protocol.verifyClient(currentPin, nonceS, auth.nonce, auth.mac)) {
-                val locked = registerFailure()
-                out.write(
-                    if (locked > 0) Protocol.authFail(Protocol.FAIL_LOCKED, locked * 1000)
-                    else Protocol.authFail(Protocol.FAIL_BAD_PIN, 0)
-                )
-                listener.onAuthFailed(locked)
-                sock.close()
-                return
+            when (val r = limiter.attempt { Protocol.verifyClient(currentPin, nonceS, auth.nonce, auth.mac) }) {
+                is AuthLimiter.Result.Locked -> {
+                    out.write(Protocol.authFail(Protocol.FAIL_LOCKED, r.retryAfterMs.toInt()))
+                    if (r.justLocked) listener.onAuthFailed(((r.retryAfterMs + 999) / 1000).toInt())
+                    sock.close(); return
+                }
+                AuthLimiter.Result.BadPin -> {
+                    out.write(Protocol.authFail(Protocol.FAIL_BAD_PIN, 0))
+                    listener.onAuthFailed(0)
+                    sock.close(); return
+                }
+                AuthLimiter.Result.Ok -> Unit
             }
-            synchronized(this) {
-                if (active != null) {
+            // autenticado: sai do prazo do handshake (se o prazo já disparou, o socket fechou)
+            if (!deadline.cancel(false)) { sock.close(); return }
+            val sess = synchronized(this) {
+                if (!running || active != null) {
                     out.write(Protocol.authFail(Protocol.FAIL_BUSY, 0)); sock.close(); return
                 }
                 val transport = if (sock.inetAddress.isLoopbackAddress) Protocol.TRANSPORT_TCP else auth.transport
@@ -186,10 +208,10 @@ class MicServer(
                 val session = ClientSession(sock, out, udp!!, rnd.nextInt(), transport, red, auth.name.ifBlank { "Computador" })
                 out.write(Protocol.authOk(Protocol.serverMac(currentPin, auth.nonce, nonceS), session.sessionId, red))
                 out.flush()
-                failures.clear()
                 active = session
+                session
             }
-            val sess = active!!
+            releasePermit()
             try {
                 listener.onClientConnected(sess)
             } catch (e: Throwable) {
@@ -199,21 +221,10 @@ class MicServer(
             controlLoop(sess, input, header, buf)
         } catch (e: Throwable) {
             if (active?.socket !== sock) runCatching { sock.close() }
+        } finally {
+            deadline.cancel(false)
+            releasePermit()
         }
-    }
-
-    private fun registerFailure(): Int {
-        val now = System.currentTimeMillis()
-        synchronized(failures) {
-            failures.addLast(now)
-            while (failures.isNotEmpty() && now - failures.first() > 60_000) failures.removeFirst()
-            if (failures.size >= 5) {
-                lockedUntil = now + 30_000
-                failures.clear()
-                return 30
-            }
-        }
-        return 0
     }
 
     private fun controlLoop(s: ClientSession, input: DataInputStream, header: ByteArray, buf: ByteArray) {
@@ -238,8 +249,18 @@ class MicServer(
         val closedByUs = s.closed
         Log.i("BezraMic", "sessão encerrada: ${if (closedByUs) "pelo celular (${s.closeReason})" else reason}")
         s.close(null)
-        synchronized(this) { if (active === s) active = null }
-        listener.onClientDisconnected(if (closedByUs) s.closeReason ?: reason else reason)
+        // Avisa ANTES de liberar a vaga: assim a queda desta sessão chega ao ouvinte antes da
+        // conexão da próxima (senão o serviço poderia parar a captura da sessão nova).
+        try {
+            listener.onClientDisconnected(if (closedByUs) s.closeReason ?: reason else reason)
+        } finally {
+            synchronized(this) { if (active === s) active = null }
+        }
+    }
+
+    companion object {
+        const val MAX_PENDING_HANDSHAKES = 4
+        const val HANDSHAKE_TIMEOUT_MS = 10_000L
     }
 }
 
