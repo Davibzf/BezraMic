@@ -75,6 +75,9 @@ android {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
             it.environment("BEZRA_PROBE", System.getenv("BEZRA_PROBE") ?: "")
+            it.environment("BEZRA_PROBE_SECS", System.getenv("BEZRA_PROBE_SECS") ?: "3")
+            it.environment("BEZRA_SERVE_SECS", System.getenv("BEZRA_SERVE_SECS") ?: "0")
+            it.environment("BEZRA_SERVE_LOG", System.getenv("BEZRA_SERVE_LOG") ?: "/tmp/bezra-serve.log")
             it.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
         }
     }

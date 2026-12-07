@@ -71,10 +71,11 @@ class CrossLanguageTest {
         serverRef = server
         server.start()
         try {
-            val p = ProcessBuilder(probe, "$host:${Protocol.TCP_PORT}", "482913", transport, "3")
+            val secs = System.getenv("BEZRA_PROBE_SECS")?.toIntOrNull() ?: 3
+            val p = ProcessBuilder(probe, "$host:${Protocol.TCP_PORT}", "482913", transport, secs.toString())
                 .redirectErrorStream(true).start()
             val out = p.inputStream.bufferedReader().readText()
-            p.waitFor(20, TimeUnit.SECONDS)
+            p.waitFor(secs + 20L, TimeUnit.SECONDS)
             println("---- sonda Rust ($transport via $host) ----\n$out")
             assertEquals("a sonda Rust deveria validar o áudio:\n$out", 0, p.exitValue())
 
