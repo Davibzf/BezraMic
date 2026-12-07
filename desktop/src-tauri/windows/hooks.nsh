@@ -72,30 +72,35 @@
     DetailPrint "Microfone virtual: código $0"
   ${EndIf}
 
-  ; Câmera virtual (Bezra Cam): registra a DLL para todos os apps do computador (uma confirmação
-  ; do UAC). Numa atualização em que o registro já aponta para esta pasta, não pede nada.
+  ; Câmera virtual (Bezra Cam), em dois registros que apontam para a mesma DLL:
+  ; 1) só para este usuário (HKCU), sem administrador: sempre funciona e já basta para os apps
+  ;    comuns (Discord, Zoom, Teams, OBS, Chrome/Edge);
+  ; 2) para o computador (HKLM), com uma confirmação do UAC: cobre também apps rodando como
+  ;    administrador. Se for recusado, fica só o registro 1 (o app pode refazer depois).
+  ; Numa atualização em que os registros já apontam para esta pasta, não pede nada.
   ${If} ${FileExists} "${BEZRA_CAM_X64}"
+    !insertmacro BEZRA_CAM_READ_USER
+    ${If} $R8 != "${BEZRA_CAM_X64}"
+      nsExec::Exec '"$SYSDIR\regsvr32.exe" /s /n /i:user "${BEZRA_CAM_X64}"'
+      Pop $1
+      ${If} ${RunningX64}
+        nsExec::Exec '"$WINDIR\SysWOW64\regsvr32.exe" /s /n /i:user "${BEZRA_CAM_X86}"'
+        Pop $2
+      ${EndIf}
+      DetailPrint "Câmera virtual (Bezra Cam): registrada para este usuário (código $1)"
+    ${EndIf}
     !insertmacro BEZRA_CAM_READ_MACHINE
     ${If} $R9 == "${BEZRA_CAM_X64}"
-      DetailPrint "Câmera virtual (Bezra Cam): já registrada"
+      DetailPrint "Câmera virtual (Bezra Cam): já registrada no computador"
     ${Else}
-      DetailPrint "Registrando a câmera virtual (Bezra Cam)..."
+      DetailPrint "Registrando a câmera virtual (Bezra Cam) para todos os apps..."
       StrCpy $0 ""
       !insertmacro BEZRA_CAM_REGSVR_ELEVATED
       !insertmacro BEZRA_CAM_READ_MACHINE
       ${If} $R9 == "${BEZRA_CAM_X64}"
         DetailPrint "Câmera virtual: registrada para todos os apps"
       ${Else}
-        ; Permissão recusada: registra só para este usuário (não precisa de administrador; vale
-        ; para os apps comuns, não para os que rodam como administrador). O app pode refazer o
-        ; registro completo depois.
-        nsExec::Exec '"$SYSDIR\regsvr32.exe" /s /n /i:user "${BEZRA_CAM_X64}"'
-        Pop $1
-        ${If} ${RunningX64}
-          nsExec::Exec '"$WINDIR\SysWOW64\regsvr32.exe" /s /n /i:user "${BEZRA_CAM_X86}"'
-          Pop $2
-        ${EndIf}
-        DetailPrint "Câmera virtual: registrada só para este usuário (código $1)"
+        DetailPrint "Câmera virtual: permissão de administrador recusada; fica só o registro do usuário"
       ${EndIf}
     ${EndIf}
   ${EndIf}

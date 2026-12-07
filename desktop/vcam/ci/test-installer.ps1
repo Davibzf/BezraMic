@@ -29,6 +29,25 @@ if ($reg -ne $dll) { Fail 'Registro' "HKLM InprocServer32 = '$reg' (esperado '$d
 else { Note 'Registro' "Bezra Cam registrada pelo instalador: $reg" }
 $reg86 = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID\$Clsid\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
 if ($reg86 -ne $dll86) { Fail 'Registro x86' "WOW6432Node InprocServer32 = '$reg86'" }
+function User-Reg([string] $node) {
+    $base = if ($node) { "HKCU:\Software\Classes\$node" } else { 'HKCU:\Software\Classes' }
+    (Get-ItemProperty "$base\CLSID\$Clsid\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
+}
+$u64 = User-Reg ''
+$u86 = User-Reg 'WOW6432Node'
+if ($u64 -ne $dll -or $u86 -ne $dll86) { Fail 'Registro usuário' "HKCU x64 = '$u64', x86 = '$u86'" }
+else { Note 'Registro usuário' "HKCU x64 = $u64; x86 = $u86" }
+
+# Atualização com a câmera em uso: um processo mantém a DLL carregada (como o Discord faria).
+$lock = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command',
+    "[void][Runtime.InteropServices.NativeLibrary]::Load('$dll'); Start-Sleep 300"
+Start-Sleep 3
+$p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru
+[void]$p.WaitForExit(600000)
+$old = @(Get-ChildItem (Split-Path $dll) -Filter '*.old*' -ErrorAction SilentlyContinue).Count
+if ($p.ExitCode -ne 0 -or -not (Test-Path $dll)) { Fail 'Atualização em uso' "código $($p.ExitCode), DLL presente: $(Test-Path $dll)" }
+else { Note 'Atualização em uso' "reinstalou com a DLL carregada por outro processo (código 0; cópias antigas renomeadas: $old)" }
+Stop-Process -Id $lock.Id -Force -ErrorAction SilentlyContinue
 
 # Reinstalação (mesma versão, silenciosa): não pode falhar nem desfazer o registro.
 $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru
@@ -39,7 +58,8 @@ $un = Join-Path $instdir 'uninstall.exe'
 $p = Start-Process -FilePath $un -ArgumentList '/S', "_?=$instdir" -PassThru
 [void]$p.WaitForExit(300000)
 $after = Machine-Reg
-if ($after) { Fail 'Desinstalação' "registro continua após desinstalar: $after" }
+$afterUser = User-Reg ''
+if ($after -or $afterUser) { Fail 'Desinstalação' "registro continua após desinstalar: '$after' / '$afterUser'" }
 else { Note 'Desinstalação' 'registro removido pelo desinstalador' }
 
 if ($failed) { exit 1 }

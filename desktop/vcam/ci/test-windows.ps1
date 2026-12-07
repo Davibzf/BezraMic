@@ -145,7 +145,12 @@ Note 'Categoria' "VideoInputDeviceCategory FriendlyName = '$friendly'"
 if (Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$Clsid") { Fail 'Remoção' 'CLSID continua em HKLM após regsvr32 /u' }
 $p = Start-Process -FilePath $Demo -ArgumentList @('--dll', "`"$Dll64`"", '--seconds', '0', '--register-user') `
     -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$Work\regu.out" -RedirectStandardError "$Work\regu.err"
+[void](Run-Wait "$env:WINDIR\SysWOW64\regsvr32.exe" @('/s', '/n', '/i:user', "`"$Dll86`""))
 $userInproc = (Get-ItemProperty "HKCU:\Software\Classes\CLSID\$Clsid\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
+$userInproc86 = (Get-ItemProperty "HKCU:\Software\Classes\WOW6432Node\CLSID\$Clsid\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
+if ($userInproc -ne "$Dll64" -or $userInproc86 -ne "$Dll86") {
+    Fail 'Registro usuário x86' "HKCU x64 = '$userInproc' (esperado $Dll64), x86 = '$userInproc86' (esperado $Dll86)"
+}
 $userInst = Test-Path "HKCU:\Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\Bezra Cam"
 if ($p.ExitCode -ne 0 -or -not $userInproc) {
     Fail 'Registro usuário' "register_user falhou ($($p.ExitCode)): $((Get-Content "$Work\regu.out" -Raw) + (Get-Content "$Work\regu.err" -Raw))"
@@ -176,6 +181,8 @@ if ($p.ExitCode -ne 0 -or -not $userInproc) {
     }
 }
 [void](Run-Wait "$env:WINDIR\System32\regsvr32.exe" @('/s', '/u', '/n', '/i:user', "`"$Dll64`""))
+[void](Run-Wait "$env:WINDIR\SysWOW64\regsvr32.exe" @('/s', '/u', '/n', '/i:user', "`"$Dll86`""))
+if (Test-Path "HKCU:\Software\Classes\CLSID\$Clsid") { Fail 'Remoção usuário' 'CLSID continua em HKCU após /u /i:user' }
 
 Write-Output "::notice title=Resumo Bezra Cam::$(Esc ($script:summary -join "`n"))"
 if ($script:failures.Count -gt 0) {
