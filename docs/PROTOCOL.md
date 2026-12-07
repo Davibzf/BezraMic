@@ -13,12 +13,13 @@ Todos os inteiros são **little-endian**.
 | Servidor de controle (TCP) | celular | 48650 |
 | Socket de áudio (UDP) | celular | 48650 |
 | Descoberta (UDP broadcast) | celular escuta | 48651 |
+| Canal de vídeo (TCP) | celular | 48652 (desde 1.3.0) |
 
 O **celular é o servidor** — o PC conecta nele. Isso permite:
 
 * **Wi-Fi:** o PC descobre o celular sozinho (broadcast) ou o usuário digita o IP mostrado no celular.
-* **USB:** o PC roda `adb forward tcp:48650 tcp:48650` e conecta em `127.0.0.1:48650`; o ADB leva a
-  conexão pelo cabo até o app.
+* **USB:** o PC roda `adb forward tcp:48650 tcp:48650` (e `tcp:48652 tcp:48652` para o vídeo) e conecta em
+  `127.0.0.1`; o ADB leva a conexão pelo cabo até o app.
 * **Firewall:** o PC só faz conexões de saída. O áudio UDP volta como resposta ao "punch" que o PC envia,
   e a descoberta volta como resposta unicast ao broadcast — o Windows não pede regra de entrada.
 
@@ -88,3 +89,57 @@ Corpo de áudio: `u32 seq`, `u8 flags`, `[960] quadro` (se não `SILENT`), `[960
 4. **Deriva de relógio:** reamostrador Catmull-Rom com controlador PI sobre a ocupação do buffer
    (±0,5 % no máximo) — a latência fica estável por horas sem cortes nem acúmulo.
 5. **Saída:** cpal/WASAPI em 48 kHz nativo quando possível, buffer de ~5 ms, soft-clip, ganho e mudo.
+
+## Câmera / webcam (desde 1.3.0)
+
+Compatível nos dois sentidos com 1.0–1.2: tudo é opcional e negociado. Um lado antigo ignora tipos de
+mensagem desconhecidos (os dois lados já faziam isso), e o celular novo só fala de vídeo quando o PC pede.
+
+### Capacidade
+
+* `HELLO.flags` bit0 = `CAP_VIDEO`: o celular tem câmera e entende as mensagens abaixo.
+* Resposta de descoberta: `flags` bit1 = `CAP_VIDEO`.
+* Sem `CAP_VIDEO`, o PC mostra "atualize o app do celular para usar a câmera" e segue só com áudio.
+
+### Mensagens de controle novas (no canal TCP 48650, mesmo enquadramento)
+
+| Tipo | Nome | Sentido | Payload |
+|---|---|---|---|
+| 0x40 | MEDIA_QUERY | PC → cel | vazio — pede `MEDIA_CAPS` |
+| 0x41 | MEDIA_CAPS | cel → PC | `u8 flags (bit0 permissão de câmera concedida, bit1 vídeo disponível)`, `u8 n_câmeras (≤ 16)`, e para cada câmera: `str8 id`, `u8 lado (0 frontal, 1 traseira, 2 externa)`, `str8 rótulo` (ex.: "Traseira · grande-angular"), `u8 flags (bit0 lanterna)`, `u8 n_tamanhos (≤ 12)`, e para cada tamanho: `u16 largura`, `u16 altura`, `u8 fps_máx` |
+| 0x42 | MEDIA_SET | PC → cel | `u8 mídia (bit0 áudio, bit1 vídeo)`, `str8 id_câmera`, `u16 largura`, `u16 altura`, `u8 fps`, `u16 kbps (0 = automático)`, `u8 opções (bit0 lanterna)` |
+| 0x43 | VIDEO_STATUS | cel → PC | `u8 estado (0 desligado, 1 iniciando, 2 transmitindo, 3 erro)`, `str8 id_câmera`, `u16 largura`, `u16 altura`, `u8 fps`, `str8 mensagem` |
+| 0x44 | KEYFRAME | PC → cel | vazio — pede um quadro-chave (o decodificador perdeu a referência) |
+| 0x45 | CLOCK | PC → cel | `u64 t_pc` (µs) |
+| 0x46 | CLOCK_REPLY | cel → PC | `u64 t_pc` (eco), `u64 t_cel` (µs, mesmo relógio dos `ts_captura`) |
+
+* Ao conectar, o celular começa **só com áudio** (como antes). O PC manda `MEDIA_SET` com o que o
+  usuário escolheu: só áudio, só câmera ou os dois.
+* `mídia` sem o bit0: o celular libera o microfone mas continua enviando quadros de áudio `SILENT`
+  (mantém a sessão viva e o relógio do PC). Sem o bit1: a câmera é liberada e o canal de vídeo fica ocioso.
+* O celular responde a todo `MEDIA_SET` com `VIDEO_STATUS` (e envia outro sempre que o estado mudar).
+  Se a resolução/fps pedida não existir, usa a mais próxima e informa a real em `VIDEO_STATUS`.
+* `CLOCK`/`CLOCK_REPLY`: o PC estima o deslocamento entre os relógios
+  (`desloc = t_cel − (t_envio + RTT/2)`, usando a amostra de menor RTT) para medir a latência de vídeo
+  ponta a ponta e sincronizar vídeo com áudio.
+
+### Canal de vídeo (TCP 48652)
+
+1. O PC conecta (Wi-Fi: IP do celular; USB: `127.0.0.1` via `adb forward tcp:48652 tcp:48652`) e envia
+   `"BZV1" ‖ u32 sessão ‖ [32] mac_v`, com
+   `mac_v = HMAC-SHA256(PIN, "BZMC-V" ‖ nonce_cel ‖ nonce_pc ‖ u32 sessão)` (nonces do handshake).
+2. O celular confere (tempo constante) contra a sessão ativa. Se não confere, fecha sem responder.
+   Um canal novo da mesma sessão substitui o anterior. Prazo de 5 s para o PC enviar esses 40 bytes.
+3. Daí em diante só o celular escreve, com quadros `[u32 len][u8 tipo][payload]` (máx. 4 MiB):
+
+| Tipo | Nome | Payload |
+|---|---|---|
+| 0x50 | VIDEO_CONFIG | `u8 codec (1 = H.264 Annex B)`, `u16 largura`, `u16 altura` (como sai do codificador), `u16 rotação` (0/90/180/270, graus no sentido horário para exibir em pé), `u8 flags (bit0 espelhar — câmera frontal)`, `u8 fps`, `[resto] SPS+PPS em Annex B` |
+| 0x51 | VIDEO_FRAME | `u32 seq`, `u64 ts_captura` (µs, relógio do `CLOCK_REPLY`), `u8 flags (bit0 quadro-chave)`, `[resto] unidade de acesso H.264 em Annex B` |
+
+* `VIDEO_CONFIG` vem antes do primeiro quadro e de novo sempre que o codificador reinicia (troca de
+  câmera, resolução, rotação). Todo quadro-chave também carrega SPS/PPS na frente.
+* H.264 **Constrained Baseline**, sem quadros B, intervalo de quadro-chave de 2 s, modo de baixa latência.
+* Baixa latência: o celular nunca acumula fila. Se o envio atrasa (mais de ~2 quadros na fila), descarta
+  quadros não-chave até o próximo quadro-chave (que pede na hora) e reduz o bitrate; volta a subir
+  quando a rede folga. O PC decodifica e exibe assim que chega, sem buffer.
