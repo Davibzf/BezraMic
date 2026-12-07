@@ -122,18 +122,12 @@ O GitHub Actions (`.github/workflows/build.yml`) gera tudo a cada push:
 Quando a versão em `desktop/src-tauri/tauri.conf.json` ainda não tem Release, o envio para `main` publica uma (`v<versão>`) com esses nomes fixos. Para lançar uma nova, suba a versão ali (e `versionName` no Android) e envie. O site aponta
 para `releases/latest/download/<arquivo>`, então cada nova versão já aparece nele sem mudar nada.
 
-## Site de instalação
+## Site
 
-A pasta `site/` é uma página estática (HTML/CSS/JS puro, sem build) publicada no GitHub Pages pelo
-workflow `.github/workflows/pages.yml`. Ela detecta o sistema do visitante, destaca o download certo,
-mostra versão e tamanho dos arquivos (API pública do GitHub) e traz o passo a passo de instalação.
-
-Para ativar: **Settings → Pages → Source: GitHub Actions**. Endereço: `https://<usuario>.github.io/BezraMic/`.
-Para testar localmente: `python3 -m http.server -d site`.
-
-**Assinatura do APK:** sem configuração, o APK sai assinado com uma chave de debug (instala normalmente).
-Para uma chave definitiva, crie os secrets `BEZRA_KEYSTORE_B64` (keystore em base64),
-`BEZRA_KEYSTORE_PASSWORD`, `BEZRA_KEY_ALIAS` e `BEZRA_KEY_PASSWORD`.
+O site de apresentação e download fica no repositório próprio
+[**Davibzf/Bezramicsite**](https://github.com/Davibzf/Bezramicsite), publicado em
+**https://davibzf.github.io/Bezramicsite/**. Os botões de download apontam para
+`releases/latest/download/<arquivo>` deste repositório, então cada versão nova aparece lá sozinha.
 
 ## Desenvolvimento
 
@@ -168,7 +162,6 @@ android/
     net/       protocolo e servidor (TCP/UDP/descoberta)
     service/   serviço em primeiro plano
     ui/        Jetpack Compose
-site/          site de instalação (GitHub Pages)
 docs/PROTOCOL.md
 ```
 
