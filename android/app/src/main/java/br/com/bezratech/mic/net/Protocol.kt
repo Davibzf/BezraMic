@@ -39,6 +39,10 @@ object Protocol {
     const val PONG = 0x21
     const val STATE = 0x30
     const val SET_MUTE = 0x31
+    const val NOTICE = 0x32
+    const val NOTICE_OK = 0
+    const val NOTICE_WARN = 1
+    const val NOTICE_ERROR = 2
     const val BYE = 0x3F
 
     const val FLAG_SILENT = 1
@@ -124,6 +128,8 @@ object Protocol {
     fun state(muted: Boolean, battery: Int, source: Int) =
         Writer(STATE).u8(if (muted) 1 else 0).u8(battery.coerceIn(0, 255)).u8(source).finish()
     fun bye(reason: Int) = Writer(BYE).u8(reason).finish()
+    /** Aviso para o PC (o PC mostra na tela e grava no log). */
+    fun notice(level: Int, text: String) = Writer(NOTICE, 260).u8(level).str8(text).finish()
 
     /** Lê `[u32 len][tipo][payload]` e devolve `[tipo][payload]` (reaproveita `buf` se couber). */
     fun readFrame(input: DataInputStream, header: ByteArray, buf: ByteArray): Pair<ByteArray, Int> {

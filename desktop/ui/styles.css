@@ -463,3 +463,5 @@ kbd { font-size: 12px; padding: 5px 10px; border-radius: var(--r-sm); background
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+.viz-overlay.warn { color: var(--warning); font-weight: 600; padding: 0 24px; text-align: center; }

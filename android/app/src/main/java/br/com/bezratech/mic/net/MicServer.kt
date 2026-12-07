@@ -187,10 +187,16 @@ class MicServer(
                 out.flush()
                 failures.clear()
                 active = session
-                listener.onClientConnected(session)
             }
-            controlLoop(active!!, input, header, buf)
-        } catch (e: Exception) {
+            val sess = active!!
+            try {
+                listener.onClientConnected(sess)
+            } catch (e: Throwable) {
+                Log.e("BezraMic", "onClientConnected", e)
+                sess.sendControl(Protocol.notice(Protocol.NOTICE_ERROR, "Erro no celular: ${e.javaClass.simpleName}: ${e.message}"))
+            }
+            controlLoop(sess, input, header, buf)
+        } catch (e: Throwable) {
             if (active?.socket !== sock) runCatching { sock.close() }
         }
     }
@@ -223,8 +229,10 @@ class MicServer(
             }
         } catch (e: SocketTimeoutException) {
             reason = "Conexão perdida (o computador parou de responder)"
-        } catch (e: Exception) {
-            if (!s.closed) reason = "Conexão perdida"
+        } catch (e: java.io.EOFException) {
+            if (!s.closed) reason = "O computador fechou a conexão"
+        } catch (e: Throwable) {
+            if (!s.closed) reason = "Conexão perdida (${e.javaClass.simpleName}: ${e.message})"
         }
         val closedByUs = s.closed
         s.close(null)
@@ -327,8 +335,15 @@ class ClientSession(
     fun close(reason: String?, code: Int = Protocol.BYE_NORMAL) {
         if (closed) return
         closeReason = reason
-        if (reason != null) runCatching { synchronized(writeLock) { out.write(Protocol.bye(code)); out.flush() } }
         closed = true
-        runCatching { socket.close() }
+        // Encerramento ordenado: BYE, depois FIN (shutdownOutput), e só então fecha. Fechar direto
+        // com dados não lidos faz o Android mandar RST, e o Windows descarta o BYE: o PC só via
+        // "o celular encerrou a conexão", sem o motivo.
+        runCatching { synchronized(writeLock) { out.write(Protocol.bye(code)); out.flush() } }
+        runCatching { socket.shutdownOutput() }
+        Thread({
+            runCatching { Thread.sleep(400) }
+            runCatching { socket.close() }
+        }, "bzmic-close").apply { isDaemon = true; start() }
     }
 }

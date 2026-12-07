@@ -31,6 +31,8 @@ pub mod msg {
     pub const PONG: u8 = 0x21;
     pub const STATE: u8 = 0x30;
     pub const SET_MUTE: u8 = 0x31;
+    /// Aviso do celular para o PC: `u8 nível (0 ok/limpa, 1 atenção, 2 erro)`, `str8 texto`.
+    pub const NOTICE: u8 = 0x32;
     pub const BYE: u8 = 0x3F;
 }
 
@@ -143,6 +145,7 @@ pub enum Message {
     Pong(u64),
     State(PhoneState),
     SetMute(bool),
+    Notice { level: u8, text: String },
     Bye(u8),
     Unknown(u8),
 }
@@ -263,6 +266,11 @@ impl Message {
                 w.u8(*m as u8);
                 w.finish()
             }
+            Message::Notice { level, text } => {
+                let mut w = W::new(msg::NOTICE);
+                w.u8(*level).str8(text);
+                w.finish()
+            }
             Message::Bye(r) => {
                 let mut w = W::new(msg::BYE);
                 w.u8(*r);
@@ -316,6 +324,7 @@ impl Message {
                 source: r.u8()?,
             }),
             msg::SET_MUTE => Message::SetMute(r.u8()? != 0),
+            msg::NOTICE => Message::Notice { level: r.u8()?, text: r.str8()? },
             msg::BYE => Message::Bye(r.u8().unwrap_or(0)),
             k => Message::Unknown(k),
         };
@@ -633,6 +642,7 @@ mod tests {
         roundtrip(Message::Ping(123456789));
         roundtrip(Message::Pong(u64::MAX));
         roundtrip(Message::State(PhoneState { muted: true, battery: 87, source: 2 }));
+        roundtrip(Message::Notice { level: 2, text: "Microfone: permissão negada".into() });
         roundtrip(Message::SetMute(true));
         roundtrip(Message::Bye(2));
     }

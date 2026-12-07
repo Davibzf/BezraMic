@@ -48,6 +48,8 @@ pub enum SessionEvent {
     Connected(SessionInfo),
     AuthFailed { reason: FailReason, retry_after_ms: u32 },
     PhoneState(PhoneState),
+    /// Aviso do celular (`level` 0 = tudo certo de novo / limpa o aviso).
+    PhoneNotice { level: u8, text: String },
     /// `fatal`: não adianta reconectar sozinho (ex.: microfone do celular falhou).
     Disconnected { reason: String, by_user: bool, fatal: bool },
 }
@@ -289,6 +291,10 @@ fn run(
                     }
                     Message::State(s) => {
                         let _ = events.send(SessionEvent::PhoneState(s));
+                    }
+                    Message::Notice { level, text } => {
+                        log::warn!("aviso do celular (nível {level}): {text}");
+                        let _ = events.send(SessionEvent::PhoneNotice { level, text });
                     }
                     Message::Bye(bye::STOPPED) => break Err(RunError::Other("A transmissão foi parada no celular".into())),
                     Message::Bye(bye::MIC_ERROR) => {

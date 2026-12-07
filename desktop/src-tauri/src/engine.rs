@@ -54,6 +54,10 @@ pub struct ConnView {
     pub redundancy: bool,
     pub connected_at_ms: Option<u64>,
     pub attempt: u32,
+    /// Aviso enviado pelo celular (ex.: falha no microfone), mostrado na tela.
+    pub phone_notice: Option<String>,
+    /// 1 = atenção, 2 = erro
+    pub phone_notice_level: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
@@ -791,6 +795,15 @@ impl Engine {
                 g.connected_info = Some(info);
             }
             SessionEvent::PhoneState(p) => g.phone = Some(p),
+            SessionEvent::PhoneNotice { level, text } => {
+                if level == 0 {
+                    g.conn.phone_notice = None;
+                    g.conn.phone_notice_level = 0;
+                } else {
+                    g.conn.phone_notice = Some(text);
+                    g.conn.phone_notice_level = level;
+                }
+            }
             SessionEvent::AuthFailed { reason, retry_after_ms } => {
                 let msg = fail_message(reason, retry_after_ms);
                 g.session = None;

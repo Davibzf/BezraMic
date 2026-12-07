@@ -17,6 +17,7 @@ const api = T
   : createDemoBackend();
 
 let S = null; // último snapshot
+let lastNotice = "";
 let M = null; // último medidor
 let tab = "wifi";
 let usbTimer = null;
@@ -256,7 +257,12 @@ function renderHero() {
   mb.title = (S.muted ? "Ativar microfone" : "Silenciar") + ` (${prettyShortcut(S.shortcut)})`;
   $("#btn-disconnect").classList.toggle("hidden", c.status === "idle" || c.status === "error");
   const ov = $("#viz-overlay");
+  const notice = c.status === "connected" && c.phoneNotice ? c.phoneNotice : "";
+  ov.classList.toggle("warn", !!notice);
+  if (notice && notice !== lastNotice) toast("Celular: " + notice, c.phoneNoticeLevel >= 2 ? "err" : "");
+  lastNotice = notice;
   ov.textContent =
+    notice ? "Celular: " + notice :
     c.status === "connected" ? (S.output ? "" : "Escolha abaixo para onde enviar o áudio.") :
     c.status === "connecting" || c.status === "reconnecting" ? "Aguardando o áudio do celular…" :
     "O áudio do celular aparece aqui ao vivo.";

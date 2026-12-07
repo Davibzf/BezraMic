@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -92,17 +93,19 @@ class MicService : Service(), MicServer.Listener {
 
     override fun onClientConnected(session: ClientSession) {
         this.session = session
-        val settings = MicState.settings.value ?: return
-        val eng = CaptureEngine(
-            this, settings,
-            sink = { seq, pcm -> session.sendAudio(seq, pcm) },
-            onLevel = { MicState.setLevel(it) },
-            onError = { msg -> MicState.update { it.copy(error = msg) }; session.close("Falha no microfone", Protocol.BYE_MIC_ERROR) },
-        )
-        eng.muted = MicState.ui.value.muted
-        capture = eng
-        eng.start()
         streamStart = System.currentTimeMillis()
+        // Nada aqui pode derrubar a conexão: qualquer erro vira um aviso na tela do PC.
+        try {
+            session.sendControl(Protocol.notice(Protocol.NOTICE_OK, "Bezra Mic Android ${appVersion()}"))
+            val settings = MicState.settings.value ?: MicSettings(Build.MODEL ?: "Android")
+            val eng = newCapture(settings, session)
+            eng.muted = MicState.ui.value.muted
+            capture = eng
+            eng.start()
+        } catch (e: Throwable) {
+            Log.e("BezraMic", "onClientConnected", e)
+            report(session, "Erro no celular ao iniciar o microfone: ${e.javaClass.simpleName}: ${e.message}")
+        }
         val usb = session.transport == Protocol.TRANSPORT_TCP
         MicState.update {
             it.copy(
@@ -113,9 +116,33 @@ class MicService : Service(), MicServer.Listener {
                 error = null,
             )
         }
-        sendState()
+        runCatching { sendState() }
         updateNotification()
     }
+
+    private fun newCapture(settings: MicSettings, sess: ClientSession) = CaptureEngine(
+        this, settings,
+        sink = { seq, pcm -> sess.sendAudio(seq, pcm) },
+        onLevel = { MicState.setLevel(it) },
+        onProblem = { msg -> if (msg == null) recovered(sess) else report(sess, msg) },
+    )
+
+    /** Mostra o erro no celular e manda para o PC, sem encerrar a conexão. */
+    private fun report(sess: ClientSession, msg: String) {
+        Log.w("BezraMic", msg)
+        MicState.update { it.copy(error = msg) }
+        sess.sendControl(Protocol.notice(Protocol.NOTICE_ERROR, msg))
+    }
+
+    private fun recovered(sess: ClientSession) {
+        MicState.update { it.copy(error = null) }
+        sess.sendControl(Protocol.notice(Protocol.NOTICE_OK, ""))
+    }
+
+    private fun appVersion(): String = runCatching {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).versionName
+    }.getOrNull() ?: "?"
 
     override fun onClientDisconnected(reason: String) {
         capture?.stop()
@@ -172,12 +199,7 @@ class MicService : Service(), MicServer.Listener {
             val sess = session ?: return
             val seq = eng.nextSeq
             eng.stop()
-            val n = CaptureEngine(
-                this, s,
-                sink = { q, pcm -> sess.sendAudio(q, pcm) },
-                onLevel = { MicState.setLevel(it) },
-                onError = { msg -> MicState.update { it.copy(error = msg) }; sess.close("Falha no microfone", Protocol.BYE_MIC_ERROR) },
-            )
+            val n = newCapture(s, sess)
             n.muted = MicState.ui.value.muted
             capture = n
             n.start(seq) // sequência contínua: o PC trata a troca como uma breve lacuna

@@ -1,6 +1,9 @@
 package br.com.bezratech.mic.audio
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -31,7 +34,8 @@ class CaptureEngine(
     private val settings: MicSettings,
     private val sink: FrameSink,
     private val onLevel: (Float) -> Unit,
-    private val onError: (String) -> Unit,
+    /** Problema no microfone (`null` = voltou a funcionar). A captura nunca desiste sozinha. */
+    private val onProblem: (String?) -> Unit,
 ) {
     fun interface FrameSink {
         /** `pcm == null` quando mudo (o PC recebe silêncio sem gastar banda). */
@@ -79,6 +83,10 @@ class CaptureEngine(
      */
     @SuppressLint("MissingPermission")
     private fun openRecorder(): AudioRecord? {
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            lastError = "o Android não deu permissão de microfone ao Bezra Mic (abra o app no celular e permita)"
+            return null
+        }
         val minBuf = AudioRecord.getMinBufferSize(Protocol.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // buffer interno pequeno (baixa latência), mas com folga para a thread nunca perder dados
         val bufBytes = max(minBuf, Protocol.FRAME_BYTES * 4)
@@ -103,8 +111,8 @@ class CaptureEngine(
                     )
                     .setBufferSizeInBytes(bufBytes)
                     .build()
-            } catch (e: Exception) {
-                lastError = e.message ?: e.javaClass.simpleName
+            } catch (e: Throwable) {
+                lastError = "${e.javaClass.simpleName}: ${e.message}"
                 Log.w("BezraMic", "fonte $src recusada: $lastError")
                 continue
             }
@@ -115,8 +123,8 @@ class CaptureEngine(
             }
             try {
                 rec.startRecording()
-            } catch (e: Exception) {
-                lastError = e.message ?: e.javaClass.simpleName
+            } catch (e: Throwable) {
+                lastError = "${e.javaClass.simpleName}: ${e.message}"
                 rec.release()
                 continue
             }
@@ -133,6 +141,7 @@ class CaptureEngine(
     }
 
     private var lastError = ""
+    private var reported: String? = null
 
     private fun loop(startSeq: Int) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -152,12 +161,12 @@ class CaptureEngine(
             while (running) {
                 val rec = openRecorder()
                 if (rec == null) {
-                    if (++failures >= 6) {
-                        onError("Não foi possível abrir o microfone: $lastError")
-                        return
-                    }
-                    // enquanto tenta de novo, manda silêncio: o PC continua conectado
-                    val until = System.currentTimeMillis() + 500
+                    // Nunca derruba a conexão: avisa (uma vez por erro diferente), manda silêncio
+                    // para o PC e tenta de novo — rápido no começo, depois a cada 2 s.
+                    failures++
+                    val msg = "Não consegui abrir o microfone: $lastError"
+                    if (failures >= 3 && msg != reported) { reported = msg; onProblem(msg) }
+                    val until = System.currentTimeMillis() + (if (failures < 3) 300 else 2000)
                     while (running && System.currentTimeMillis() < until) {
                         sink.onFrame(seq++, null); nextSeq = seq
                         Thread.sleep(10)
@@ -182,6 +191,7 @@ class CaptureEngine(
                         }
                         if (!running) break
                         failures = 0
+                        if (reported != null) { reported = null; onProblem(null) }
 
                         // ganho em ponto fixo (Q12) com saturação + pico do quadro
                         val g = gain
@@ -222,18 +232,20 @@ class CaptureEngine(
                     }
                 } catch (e: Exception) {
                     Log.w("BezraMic", "captura caiu, reabrindo", e)
-                    lastError = e.message ?: e.javaClass.simpleName
+                    lastError = "${e.javaClass.simpleName}: ${e.message}"
                     failures++
                 } finally {
                     runCatching { rec.stop() }
-                    ns?.release()
-                    agc?.release()
-                    rec.release()
+                    runCatching { ns?.release() }
+                    runCatching { agc?.release() }
+                    runCatching { rec.release() }
                 }
             }
-        } catch (e: Exception) {
+        } catch (e: InterruptedException) {
+            // parada normal
+        } catch (e: Throwable) {
             Log.e("BezraMic", "captura", e)
-            if (running) onError("A captura do microfone parou: ${e.message}")
+            if (running) runCatching { onProblem("A captura do microfone parou: ${e.javaClass.simpleName}: ${e.message}") }
         } finally {
             onLevel(0f)
             running = false
