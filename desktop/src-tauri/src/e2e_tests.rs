@@ -141,6 +141,18 @@ fn engine_camera_end_to_end() {
     e.set_vcam(false, None).unwrap();
     assert!(!e.snapshot().video.vcam.state.running);
 
+    // ninguém vendo (sem prévia, sem câmera virtual): a decodificação pausa e poupa CPU;
+    // ao abrir a prévia de novo, volta a partir de um quadro-chave
+    wait("decodificação em pausa", 3, || !e.hub().decode_enabled());
+    std::thread::sleep(Duration::from_millis(200));
+    let d0 = delivered(&e);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(delivered(&e) <= d0 + 1, "sem decodificar com ninguém vendo");
+    let jpeg2: Msgs = Default::default();
+    e.start_preview(channel(&jpeg2), "jpeg", 640, 15).unwrap();
+    wait("decodificação de volta", 6, || delivered(&e) >= d0 + 10);
+    e.stop_preview();
+
     // 6) de volta a só áudio: vídeo desligado, áudio segue
     e.set_media_mode("audio").unwrap();
     let s = wait_snap(&e, "vídeo desligado", 5, |s| s.video.state == "off");

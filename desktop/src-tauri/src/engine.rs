@@ -1843,6 +1843,9 @@ impl Engine {
             }
             if tick.is_multiple_of(10) {
                 self.update_av_delay();
+                // só decodifica com alguém vendo: prévia aberta ou Bezra Cam ligada
+                let watching = self.preview.lock().is_some() || self.vcam.lock().is_some();
+                self.hub.set_decode_enabled(watching);
             }
 
             // listas lentas

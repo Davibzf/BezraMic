@@ -300,12 +300,24 @@ pub struct VideoHub {
     wake: Mutex<()>,
     cv: Condvar,
     info: ArcSwapOption<VideoStreamInfo>,
+    /// Decodificação em pausa (ninguém vendo: sem prévia e sem câmera virtual) — economiza CPU.
+    decode_paused: AtomicBool,
     pub stats: VideoStats,
 }
 
 impl VideoHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Liga/desliga a decodificação sem derrubar o canal. Ao religar, o decodificador espera o
+    /// próximo quadro-chave (pedido na hora), então a imagem volta em ~1 RTT.
+    pub fn set_decode_enabled(&self, on: bool) {
+        self.decode_paused.store(!on, Relaxed);
+    }
+
+    pub fn decode_enabled(&self) -> bool {
+        !self.decode_paused.load(Relaxed)
     }
 
     /// Último quadro decodificado (sem trava; um `Arc` clonado).
@@ -905,6 +917,7 @@ fn take_free(pool: &mut Vec<Arc<VideoFrame>>) -> Arc<VideoFrame> {
 fn decode_loop(sh: &Shared, opts: VideoOptions) {
     let mut dec = H264Decoder::new(opts);
     let mut batch: Vec<Item> = Vec::with_capacity(16);
+    let mut was_paused = false;
     while !sh.stop.load(Relaxed) {
         {
             let mut q = sh.queue.lock();
@@ -939,6 +952,21 @@ fn decode_loop(sh: &Shared, opts: VideoOptions) {
                 Item::Config(c) => dec.configure(c),
                 Item::Reset => dec.reset_sequence(),
                 Item::Frame { seq, ts, key, au } => {
+                    let paused = opts.decode && !sh.hub.decode_enabled();
+                    if paused {
+                        // ninguém vendo: não decodifica; ao voltar, recomeça de um quadro-chave
+                        was_paused = true;
+                        dec.need_key = true;
+                        dec.last_seq = Some(seq);
+                        recycle_au(sh, au);
+                        continue;
+                    }
+                    if was_paused {
+                        was_paused = false;
+                        if !key && sh.keyframe.request() {
+                            sh.hub.stats.with(|s| s.keyframe_requests += 1);
+                        }
+                    }
                     if skip_until.is_some_and(|k| idx < k) {
                         sh.hub.stats.with(|s| s.frames_dropped += 1);
                         // a sequência continua contando a partir do descartado

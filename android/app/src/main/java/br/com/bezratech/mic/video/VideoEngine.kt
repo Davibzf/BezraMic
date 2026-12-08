@@ -453,8 +453,8 @@ class VideoEngine(
             }
 
             /**
-             * Etapa 0: tudo (inclusive chaves de baixa latência do fabricante); 1: só chaves padrão
-             * do Android; 2: o mínimo. Codificadores que não conhecem uma chave costumam ignorá-la,
+             * Etapa 0: tudo (inclusive chaves do fabricante e cabeçalho nos quadros-chave); 1: chaves
+             * padrão de baixa latência; 2: o mínimo. Codificadores que não conhecem uma chave costumam ignorá-la,
              * mas alguns recusam a configuração inteira — daí as etapas.
              */
             private fun format(info: MediaCodecInfo, vc: MediaCodecInfo.CodecCapabilities, w: Int, h: Int, fps: Int, kbps: Int, stage: Int): MediaFormat {
@@ -480,7 +480,9 @@ class VideoEngine(
                 f.setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
                 if (Build.VERSION.SDK_INT >= 29) {
                     f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                    f.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                    // SPS/PPS já vão na frente de todo quadro-chave por conta própria; esta chave só
+                    // ajuda e é a que mais codificadores recusam (ACodec devolve -22), então fica na etapa 0
+                    if (stage == 0) f.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
                 }
                 if (Build.VERSION.SDK_INT >= 30) {
                     f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)

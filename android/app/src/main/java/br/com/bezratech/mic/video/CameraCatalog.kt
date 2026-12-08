@@ -91,8 +91,11 @@ class CameraCatalog(private val ctx: Context) {
                     if (!backwardCompatible(pch)) continue
                     if (pch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) == null) continue
                     val fov = fovOf(pch)
-                    // a lente que a lógica já usa por padrão não vira uma entrada repetida
-                    if (r.fov > 0 && fov > 0 && kotlin.math.abs(fov - r.fov) / r.fov < 0.08) continue
+                    // sem campo de visão não dá para dizer que lente é (nem nomear direito)
+                    if (fov <= 0) continue
+                    // a lente que a lógica já usa por padrão, ou outra igual já listada, não repete
+                    val known = listOf(r.fov) + raws.filter { it.openId == r.openId && it.physicalId != null }.map { it.fov }
+                    if (known.any { it > 0 && kotlin.math.abs(fov - it) / it < 0.08 }) continue
                     raws += Raw("${r.openId}:$pid", r.openId, pid, pch, r.facing, fov)
                 }
             }
