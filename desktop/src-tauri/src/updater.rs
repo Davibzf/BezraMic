@@ -8,7 +8,8 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -19,6 +20,53 @@ const WINDOWS_ASSET: &str = "BezraMic-Windows-Setup.exe";
 /// Limite de sanidade para o instalador (o real tem poucas dezenas de MB).
 const MAX_ASSET_SIZE: u64 = 512 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+
+/// Trava de tempo: deixa passar uma vez e recusa novas tentativas por `intervalo`.
+///
+/// Proteção contra cliques em rajada (ou qualquer laço na interface) abrindo o navegador
+/// ou o instalador várias vezes: na 1.1.0 um único clique virava milhares de chamadas e
+/// abria milhares de abas. Agora, por mais chamadas que cheguem, só a primeira age.
+pub struct Gate {
+    last: Mutex<Option<Instant>>,
+    interval: Duration,
+}
+
+impl Gate {
+    pub const fn new(interval: Duration) -> Self {
+        Self { last: Mutex::new(None), interval }
+    }
+
+    /// `true` só se a última passagem foi há mais de `intervalo` (ou nunca houve).
+    pub fn try_pass(&self) -> bool {
+        self.try_pass_at(Instant::now())
+    }
+
+    fn try_pass_at(&self, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            Some(t) if now.saturating_duration_since(t) < self.interval => false,
+            _ => {
+                *last = Some(now);
+                true
+            }
+        }
+    }
+}
+
+/// Qualquer abertura de navegador pelo app passa por aqui: no máximo uma a cada 10 s.
+pub static BROWSER_GATE: Gate = Gate::new(Duration::from_secs(10));
+/// O botão de atualizar age no máximo uma vez a cada 3 s.
+pub static UPDATE_CLICK_GATE: Gate = Gate::new(Duration::from_secs(3));
+
+/// Abre `url` no navegador respeitando a trava: chamadas repetidas são ignoradas em silêncio.
+pub fn open_in_browser(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
+    if !BROWSER_GATE.try_pass() {
+        log::warn!("abertura de navegador ignorada (repetida em menos de 10 s): {url}");
+        return Ok(());
+    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
 
 #[derive(Debug, Clone)]
 pub struct Release {
@@ -258,6 +306,32 @@ pub fn launch_installer(path: &Path, sha256: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_lets_only_one_through_a_burst() {
+        let g = Gate::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+        assert!(g.try_pass_at(t0));
+        // rajada de 10 mil chamadas no mesmo instante (o caso da 1.1.0): nenhuma passa
+        let passed = (0..10_000).filter(|i| g.try_pass_at(t0 + Duration::from_micros(*i))).count();
+        assert_eq!(passed, 0);
+        assert!(!g.try_pass_at(t0 + Duration::from_millis(9_999)));
+        assert!(g.try_pass_at(t0 + Duration::from_secs(10)));
+        assert!(!g.try_pass_at(t0 + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn gate_survives_threads() {
+        let g = std::sync::Arc::new(Gate::new(Duration::from_secs(60)));
+        let hs: Vec<_> = (0..16)
+            .map(|_| {
+                let g = g.clone();
+                std::thread::spawn(move || (0..500).filter(|_| g.try_pass()).count())
+            })
+            .collect();
+        let total: usize = hs.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total, 1);
+    }
 
     #[test]
     fn version_compare() {

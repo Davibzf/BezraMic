@@ -729,6 +729,11 @@ impl Engine {
     /// Botão "Atualizar agora". Windows: instala por cima e reabre o app. Outros sistemas:
     /// abre a página de download.
     pub fn install_update(&self) -> Result<(), String> {
+        // um clique = uma ação, por mais chamadas que a interface mande em sequência
+        if !crate::updater::UPDATE_CLICK_GATE.try_pass() {
+            log::warn!("clique repetido em \"atualizar\" ignorado");
+            return Ok(());
+        }
         let (file, state) = {
             let g = self.inner.lock();
             (g.update_file.clone(), g.update.as_ref().map(|u| u.state.clone()))
@@ -765,11 +770,12 @@ impl Engine {
             }
             (Some("downloading"), _) => Err("A atualização ainda está sendo baixada.".into()),
             (Some("installing"), _) => Ok(()), // clique repetido: o instalador já foi aberto
-            _ => {
-                use tauri_plugin_opener::OpenerExt;
+            // só abre a página quando há mesmo uma versão nova sem download pelo app
+            (Some("available"), _) => {
                 let app = self.app.as_ref().ok_or("sem janela")?;
-                app.opener().open_url(crate::updater::RELEASES_PAGE, None::<&str>).map_err(|e| e.to_string())
+                crate::updater::open_in_browser(app, crate::updater::RELEASES_PAGE)
             }
+            _ => Ok(()),
         }
     }
 

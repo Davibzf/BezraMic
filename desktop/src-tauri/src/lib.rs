@@ -205,8 +205,7 @@ fn open_link(app: AppHandle, which: String) -> Result<(), String> {
         "bezratech" => "https://www.bezratech.com.br",
         _ => return Err("link desconhecido".into()),
     };
-    use tauri_plugin_opener::OpenerExt;
-    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+    updater::open_in_browser(&app, url)
 }
 
 #[tauri::command]

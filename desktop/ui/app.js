@@ -936,7 +936,14 @@ function setupUi() {
   );
   $("#usb-refresh").addEventListener("click", () => api.invoke("refresh_usb"));
   // registrado uma vez só (antes ficava em renderControls e acumulava um ouvinte por render)
-  $("#update-action").addEventListener("click", () => api.invoke("install_update").catch((e) => toast(errText(e), "err")));
+  // e com trava: o botão fica desativado por 3 s após o clique (o lado Rust também recusa repetições)
+  $("#update-action").addEventListener("click", (ev) => {
+    const b = ev.currentTarget;
+    if (b.disabled) return;
+    b.disabled = true;
+    setTimeout(() => (b.disabled = false), 3000);
+    api.invoke("install_update").catch((e) => toast(errText(e), "err"));
+  });
 
   $("#manual-form").addEventListener("submit", (e) => {
     e.preventDefault();

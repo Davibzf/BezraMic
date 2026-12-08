@@ -10,6 +10,17 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+## [1.3.2] - 2026-12-08
+
+### Corrigido
+- **Atualizar abria centenas de abas do navegador.** Na 1.1.0 o botão "Atualizar" ganhava um
+  ouvinte novo a cada redesenho da tela, então um clique virava milhares de chamadas e cada uma
+  abria a página de versões. O ouvinte duplicado já tinha saído na 1.2.0; agora há também travas
+  em duas camadas: o botão fica desativado 3 s após o clique, o app recusa cliques repetidos em
+  "Atualizar" por 3 s e qualquer abertura de navegador pelo app acontece no máximo uma vez a cada
+  10 s. Testado com 2000 redesenhos e 50 cliques seguidos: uma única ação.
+- O botão só abre a página de download quando há de fato uma versão nova sem download pelo app.
+
 ## [1.3.1] - 2026-12-08
 
 ### Melhorado
