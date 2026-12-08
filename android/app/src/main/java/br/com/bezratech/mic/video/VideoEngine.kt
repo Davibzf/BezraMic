@@ -426,18 +426,40 @@ class VideoEngine(
         private var keyPending = false
 
         companion object {
+            /** Chaves que algum codificador pode recusar, da que menos ajuda na latência à que mais ajuda. */
+            private val OPTIONAL_KEYS = listOf(
+                MediaFormat.KEY_OPERATING_RATE, MediaFormat.KEY_PRIORITY, "latency", "low-latency",
+                MediaFormat.KEY_BITRATE_MODE, MediaFormat.KEY_PROFILE,
+            )
+
             /** Tenta os codificadores (hardware primeiro) com configurações cada vez mais simples. */
             fun create(engine: VideoEngine, c: CameraCatalog.Camera, w: Int, h: Int, fps: Int, kbps: Int): Encoder? {
                 val infos = Encoders.candidates()
                 for (info in infos) {
                     val vc = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull() ?: continue
                     if (vc.videoCapabilities?.isSizeSupported(w, h) == false) continue
-                    for (stage in 0..2) {
+                    for (stage in 0..1) {
                         val e = Encoder(engine, c, w, h, fps)
                         if (e.configure(info.name, format(info, vc, w, h, fps, kbps, stage))) {
                             Log.i("BezraMic", "codificador ${info.name} (etapa $stage) ${w}x$h@$fps ${kbps}kb/s")
                             return e
                         }
+                    }
+                    // recusou: tira uma chave de cada vez para manter o máximo de baixa latência possível
+                    // (cumulativo: do que menos importa para a latência ao que mais importa)
+                    val skip = mutableSetOf<String>()
+                    for (k in OPTIONAL_KEYS) {
+                        skip += k
+                        val e = Encoder(engine, c, w, h, fps)
+                        if (e.configure(info.name, format(info, vc, w, h, fps, kbps, 1, skip))) {
+                            Log.i("BezraMic", "codificador ${info.name} sem $skip ${w}x$h@$fps ${kbps}kb/s")
+                            return e
+                        }
+                    }
+                    val e = Encoder(engine, c, w, h, fps)
+                    if (e.configure(info.name, format(info, vc, w, h, fps, kbps, 2))) {
+                        Log.i("BezraMic", "codificador ${info.name} (mínimo) ${w}x$h@$fps ${kbps}kb/s")
+                        return e
                     }
                 }
                 // reserva: o que o Android escolher para H.264
@@ -457,40 +479,52 @@ class VideoEngine(
              * padrão de baixa latência; 2: o mínimo. Codificadores que não conhecem uma chave costumam ignorá-la,
              * mas alguns recusam a configuração inteira — daí as etapas.
              */
-            private fun format(info: MediaCodecInfo, vc: MediaCodecInfo.CodecCapabilities, w: Int, h: Int, fps: Int, kbps: Int, stage: Int): MediaFormat {
+            private fun format(info: MediaCodecInfo, vc: MediaCodecInfo.CodecCapabilities, w: Int, h: Int, fps: Int, kbps: Int, stage: Int, skip: Set<String> = emptySet()): MediaFormat {
                 val f = baseFormat(w, h, fps, kbps)
+                fun put(k: String, v: Int) { if (k !in skip) f.setInteger(k, v) }
                 if (stage >= 2) return f
                 // CBR: tamanho de quadro estável (sem picos que atrasam a rede); VBR se não houver
                 vc.encoderCapabilities?.let { ec ->
                     when {
                         ec.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) ->
-                            f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                            put(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                         ec.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) ->
-                            f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                            put(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                     }
                 }
                 val profiles = vc.profileLevels.map { it.profile }
                 val constrained = 0x10000 // AVCProfileConstrainedBaseline (API 27)
-                when {
-                    Build.VERSION.SDK_INT >= 27 && constrained in profiles -> f.setInteger(MediaFormat.KEY_PROFILE, constrained)
-                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline in profiles ->
-                        f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                val profile = when {
+                    // Constrained Baseline só na etapa 0: codificadores OMX costumam recusar o valor
+                    // estendido; Baseline sem quadros B decodifica igual do lado do PC
+                    stage == 0 && Build.VERSION.SDK_INT >= 27 && constrained in profiles -> constrained
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline in profiles -> MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+                    else -> null
                 }
-                f.setInteger(MediaFormat.KEY_PRIORITY, 0) // tempo real
-                f.setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+                if (profile != null && MediaFormat.KEY_PROFILE !in skip) {
+                    // perfil sem nível é recusado pelo ACodec (erro -38): manda o maior nível suportado
+                    val level = vc.profileLevels.filter { it.profile == profile }.maxOfOrNull { it.level }
+                    if (level != null) {
+                        f.setInteger(MediaFormat.KEY_PROFILE, profile)
+                        f.setInteger(MediaFormat.KEY_LEVEL, level)
+                    }
+                }
+                put(MediaFormat.KEY_PRIORITY, 0) // tempo real
+                put(MediaFormat.KEY_OPERATING_RATE, fps)
                 if (Build.VERSION.SDK_INT >= 29) {
-                    f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    put(MediaFormat.KEY_MAX_B_FRAMES, 0)
                     // SPS/PPS já vão na frente de todo quadro-chave por conta própria; esta chave só
                     // ajuda e é a que mais codificadores recusam (ACodec devolve -22), então fica na etapa 0
-                    if (stage == 0) f.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                    if (stage == 0) put(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
                 }
                 if (Build.VERSION.SDK_INT >= 30) {
-                    f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                    f.setInteger(MediaFormat.KEY_LATENCY, 1)
+                    // só se o codificador declarar suporte: os que não têm recusam a configuração inteira
+                    if (vc.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) put(MediaFormat.KEY_LOW_LATENCY, 1)
+                    put(MediaFormat.KEY_LATENCY, 1)
                 }
                 if (stage == 0) {
                     val n = info.name.lowercase()
-                    if (n.startsWith("c2.qti") || n.startsWith("omx.qcom")) f.setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
+                    if (n.startsWith("c2.qti") || n.startsWith("omx.qcom")) put("vendor.qti-ext-enc-low-latency.enable", 1)
                 }
                 return f
             }

@@ -10,6 +10,14 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+## [1.3.1] - 2026-12-08
+
+### Melhorado
+- Câmera no celular: o codificador de vídeo agora informa perfil **e** nível do H.264 e só pede o modo de baixa latência quando o aparelho declara suporte. Em celulares que recusavam a configuração completa, o vídeo deixa de cair na configuração mínima e mantém controle de taxa e baixa latência; a câmera também liga mais rápido.
+- Câmera no celular: lentes iguais de uma mesma câmera não aparecem mais repetidas na lista do PC.
+- PC: a decodificação do vídeo pausa sozinha quando ninguém está vendo (sem prévia aberta e com a Bezra Cam desligada), economizando CPU; ao abrir a prévia, a imagem volta na hora.
+
+
 ## [1.3.0] - 2026-12-07
 
 O celular agora também é a webcam do PC.
@@ -102,7 +110,8 @@ Versão de auditoria completa de segurança e qualidade.
 - Áudio PCM de 16 bits a 48 kHz sem compressão, jitter buffer adaptativo e anti-perda por redundância.
 - Pareamento por PIN de 6 dígitos com desafio-resposta HMAC-SHA256.
 
-[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.0...HEAD
+[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/Davibzf/BezraMic/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/Davibzf/BezraMic/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Davibzf/BezraMic/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Davibzf/BezraMic/compare/v1.0.3...v1.1.0
