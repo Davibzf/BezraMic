@@ -181,15 +181,10 @@ class CaptureEngine(
                     // Nunca derruba a conexão: avisa (uma vez por erro diferente), manda silêncio
                     // para o PC e tenta de novo — rápido no começo, depois a cada 2 s.
                     failures++
-                    val msg = "Não consegui abrir o microfone: $lastError"
-                    if (failures >= 3 && msg != reported) { reported = msg; onProblem(msg) }
-                    val until = System.currentTimeMillis() + (if (failures < 3) 300 else 2000)
-                    while (running && micEnabled && System.currentTimeMillis() < until) {
-                        sink.onFrame(seq++, null); nextSeq = seq
-                        Thread.sleep(10)
-                    }
+                    seq = waitBeforeRetry(failures, "Não consegui abrir o microfone: $lastError", seq)
                     continue
                 }
+                var readFailed = false
                 var ns: NoiseSuppressor? = null
                 var agc: AutomaticGainControl? = null
                 if (settings.noiseSuppression && NoiseSuppressor.isAvailable()) {
@@ -251,12 +246,16 @@ class CaptureEngine(
                     Log.w("BezraMic", "captura caiu, reabrindo", e)
                     lastError = "${e.javaClass.simpleName}: ${e.message}"
                     failures++
+                    readFailed = true
                 } finally {
                     runCatching { rec.stop() }
                     runCatching { ns?.release() }
                     runCatching { agc?.release() }
                     runCatching { rec.release() }
                 }
+                // read() falhando logo depois de abrir (microfone tomado por outro app, servidor de
+                // áudio caído): mesma espera com silêncio e aviso, sem reabrir em laço apertado
+                if (readFailed) seq = waitBeforeRetry(failures, "O microfone parou de responder: $lastError", seq)
             }
         } catch (e: InterruptedException) {
             // parada normal
@@ -267,6 +266,22 @@ class CaptureEngine(
             onLevel(0f)
             running = false
         }
+    }
+
+    /**
+     * Espera antes de reabrir o microfone mandando quadros de silêncio ao PC (a sessão segue viva):
+     * 300 ms nas primeiras falhas, depois 2 s, avisando o problema (uma vez por mensagem diferente)
+     * a partir da 3ª falha seguida. Devolve a próxima sequência.
+     */
+    private fun waitBeforeRetry(failures: Int, msg: String, startSeq: Int): Int {
+        var seq = startSeq
+        if (failures >= 3 && msg != reported) { reported = msg; onProblem(msg) }
+        val until = System.currentTimeMillis() + (if (failures < 3) 300 else 2000)
+        while (running && micEnabled && System.currentTimeMillis() < until) {
+            sink.onFrame(seq++, null); nextSeq = seq
+            Thread.sleep(10)
+        }
+        return seq
     }
 
     companion object {

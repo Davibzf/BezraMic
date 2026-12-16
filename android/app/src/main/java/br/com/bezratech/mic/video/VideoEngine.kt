@@ -6,6 +6,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
@@ -91,10 +92,37 @@ class VideoEngine(
     private var previewSurfaceOf: SurfaceTexture? = null
     private var previewBroken = false
     private var released = false
+    /** A câmera foi tomada por outro app: volta sozinha assim que o Android avisar que ela está livre. */
+    private var waitingAvailable = false
+    private var failedAt = 0L
     @Volatile var status = Status(Protocol.VIDEO_OFF, null, 0, 0, 0, 0, false, "")
         private set
 
     @Volatile private var deviceOrientation = 0
+
+    /**
+     * Avisos do Android de câmera livre (roda na thread "bzmic-camera"): quando o outro app solta
+     * a câmera que o PC pediu, reabre na hora, sem esperar a próxima tentativa (nem depois de
+     * esgotar as tentativas).
+     */
+    private val availability = object : CameraManager.AvailabilityCallback() {
+        override fun onCameraAvailable(cameraId: String) {
+            if (released || want == null || !waitingAvailable) return
+            val c = camera ?: return
+            if (cameraId != c.openId || device != null || encoder != null) return
+            if (status.state != Protocol.VIDEO_ERROR) return
+            // ignora o aviso causado pelo nosso próprio fechamento logo após a falha
+            if (SystemClock.elapsedRealtime() - failedAt < 500) return
+            Log.i("BezraMic", "vídeo: câmera ${c.openId} livre de novo, reabrindo")
+            retries = 0
+            startPipeline()
+        }
+    }
+
+    init {
+        runCatching { catalog.manager.registerAvailabilityCallback(availability, cam) }
+            .onFailure { Log.w("BezraMic", "sem aviso de câmera livre: ${it.message}") }
+    }
 
     // ------------------------------------------------------------- API (qualquer thread)
 
@@ -131,6 +159,7 @@ class VideoEngine(
         cam.post {
             released = true
             want = null
+            runCatching { catalog.manager.unregisterAvailabilityCallback(availability) }
             teardown()
             releasePreviewSurface()
             camThread.quitSafely()
@@ -188,11 +217,21 @@ class VideoEngine(
         startPipeline()
     }
 
+    /**
+     * Abre a câmera primeiro e só então cria o codificador: com a câmera ocupada por outro app,
+     * as tentativas não ficam criando e destruindo codificadores à toa.
+     */
     private fun startPipeline() {
         teardown()
+        waitingAvailable = false
         val c = camera ?: return
         val g = ++gen
         emit(Protocol.VIDEO_STARTING, "Abrindo ${c.label}…")
+        openCamera(c, g)
+    }
+
+    /** Câmera aberta: cria o codificador. `false` = falhou (o erro já foi avisado). */
+    private fun startEncoder(c: CameraCatalog.Camera): Boolean {
         val e = try {
             Encoder.create(this, c, width, height, fps, kbps)
         } catch (t: Throwable) {
@@ -201,12 +240,12 @@ class VideoEngine(
         }
         if (e == null) {
             fail("O codificador de vídeo do celular não aceitou ${width}×$height a $fps fps. Tente uma resolução menor.", retry = false)
-            return
+            return false
         }
         e.rotation = rotationFor(c)
         encoder = e
         listener.onTargetKbps(kbps)
-        openCamera(c, g)
+        return true
     }
 
     @SuppressLint("MissingPermission") // conferida em applyNow (e de novo pelo próprio Android)
@@ -216,23 +255,35 @@ class VideoEngine(
                 override fun onOpened(d: CameraDevice) {
                     if (g != gen || released) { runCatching { d.close() }; return }
                     device = d
-                    createSession()
+                    if (startEncoder(c)) createSession()
                 }
 
                 override fun onDisconnected(d: CameraDevice) {
                     runCatching { d.close() }
-                    if (g == gen) lost("A câmera foi desconectada ou outro app passou a usá-la.")
+                    if (g == gen) lost("A câmera foi desconectada ou outro app passou a usá-la.", busy = true)
                 }
 
                 override fun onError(d: CameraDevice, error: Int) {
                     runCatching { d.close() }
-                    if (g == gen) lost(cameraErrorText(error))
+                    if (g != gen) return
+                    when (error) {
+                        // bloqueio do aparelho: tentar de novo não adianta
+                        CameraDevice.StateCallback.ERROR_CAMERA_DISABLED -> fail(cameraErrorText(error), retry = false)
+                        CameraDevice.StateCallback.ERROR_CAMERA_IN_USE, CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE ->
+                            lost(cameraErrorText(error), busy = true)
+                        else -> lost(cameraErrorText(error))
+                    }
                 }
             }, cam)
         } catch (e: SecurityException) {
             fail("O Android não deixou o Bezra Mic usar a câmera agora. Abra o app no celular e tente de novo.", retry = false)
         } catch (e: CameraAccessException) {
-            lost(accessErrorText(e))
+            when (e.reason) {
+                CameraAccessException.CAMERA_DISABLED -> fail(accessErrorText(e), retry = false)
+                CameraAccessException.CAMERA_IN_USE, CameraAccessException.MAX_CAMERAS_IN_USE, CameraAccessException.CAMERA_DISCONNECTED ->
+                    lost(accessErrorText(e), busy = true)
+                else -> lost(accessErrorText(e))
+            }
         } catch (e: Exception) {
             lost("Não consegui abrir a câmera: ${e.javaClass.simpleName}: ${e.message}")
         }
@@ -342,12 +393,17 @@ class VideoEngine(
         CameraPreview.engineUses(null)
     }
 
-    /** Câmera caiu (outro app, desconectada, erro): avisa e tenta de novo a cada 3 s. */
-    private fun lost(msg: String) = fail(msg, retry = true)
+    /**
+     * Câmera caiu (outro app, desconectada, erro): avisa e tenta de novo a cada 3 s. Com `busy`
+     * (outro app pegou a câmera), também reabre assim que o Android avisar que ela ficou livre.
+     */
+    private fun lost(msg: String, busy: Boolean = false) = fail(msg, retry = true, busy = busy)
 
-    private fun fail(msg: String, retry: Boolean) {
+    private fun fail(msg: String, retry: Boolean, busy: Boolean = false) {
         Log.w("BezraMic", "vídeo: $msg")
         teardown()
+        waitingAvailable = busy && want != null
+        failedAt = SystemClock.elapsedRealtime()
         emit(Protocol.VIDEO_ERROR, msg)
         if (retry && want != null && retries < MAX_RETRIES) {
             retries++

@@ -65,6 +65,10 @@ jobs:
     if: ${{ !startsWith(github.ref, 'refs/heads/feat/') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    outputs:
+      # "true" quando o APK saiu com chave temporária (sem o secret BEZRA_KEYSTORE_B64): o job
+      # release avisa isso nas notas da versão.
+      temp_key: ${{ steps.key.outputs.temp_key }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -92,6 +96,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y libasound2-dev
           cargo build --release -p bezra-mic-core --example probe
       - name: Chave de assinatura
+        id: key
         env:
           KEYSTORE_B64: ${{ secrets.BEZRA_KEYSTORE_B64 }}
         run: |
@@ -99,8 +104,12 @@ jobs:
           umask 077
           if [ -n "$KEYSTORE_B64" ]; then
             printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "temp_key=false" >> "$GITHUB_OUTPUT"
           else
+            # Continua o build (PRs e forks não têm o secret), mas cada build sai com uma chave
+            # aleatória nova: o Android recusa instalar por cima e a atualização pelo app quebra.
             echo "::warning::Sem o secret BEZRA_KEYSTORE_B64: APK assinado com chave temporária (atualizações exigem reinstalar)."
+            echo "temp_key=true" >> "$GITHUB_OUTPUT"
             keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storepass android -alias bezramic \
               -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Bezra Mic,O=Bezratech,C=BR" >/dev/null
           fi
@@ -111,17 +120,41 @@ jobs:
           BEZRA_KEYSTORE_PASSWORD: ${{ secrets.BEZRA_KEYSTORE_B64 != '' && secrets.BEZRA_KEYSTORE_PASSWORD || 'android' }}
           BEZRA_KEY_ALIAS: ${{ secrets.BEZRA_KEYSTORE_B64 != '' && secrets.BEZRA_KEY_ALIAS || 'bezramic' }}
           BEZRA_KEY_PASSWORD: ${{ secrets.BEZRA_KEYSTORE_B64 != '' && secrets.BEZRA_KEY_PASSWORD || 'android' }}
+          # SHA-256 do certificado oficial (variável ou secret do repositório; pode estar vazio). O app
+          # usa o valor (buildConfigField) para conferir a assinatura dos APKs de atualização.
+          BEZRA_RELEASE_CERT_SHA256: ${{ vars.BEZRA_CERT_SHA256 || secrets.BEZRA_CERT_SHA256 }}
         run: |
           chmod +x gradlew
           set -o pipefail
           ./gradlew --no-daemon assembleRelease 2>&1 | tee ../gradle.log
           mkdir -p ../dist && cp app/build/outputs/apk/release/app-release.apk ../dist/BezraMic-Android.apk
+      - name: Conferir o certificado do APK
+        if: steps.key.outputs.temp_key == 'false'
+        env:
+          EXPECTED: ${{ vars.BEZRA_CERT_SHA256 || secrets.BEZRA_CERT_SHA256 }}
+        run: |
+          # Com a chave oficial, o certificado do APK precisa ser o de sempre; senão as atualizações
+          # pelo app (e por cima da versão instalada) quebram. Sem BEZRA_CERT_SHA256 só mostra o valor.
+          out=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/BezraMic-Android.apk)
+          got=$(printf '%s\n' "$out" | sed -n 's/^Signer #1 certificate SHA-256 digest: *//p' | head -1 | tr -d ': ' | tr 'A-F' 'a-f')
+          [ -n "$got" ] || { echo "::error::Não consegui ler o certificado do APK"; printf '%s\n' "$out"; exit 1; }
+          echo "Certificado do APK (SHA-256): $got"
+          if [ -n "$EXPECTED" ]; then
+            want=$(printf '%s' "$EXPECTED" | tr -d ': \r\n' | tr 'A-F' 'a-f')
+            if [ "$got" != "$want" ]; then
+              echo "::error::Certificado do APK ($got) diferente de BEZRA_CERT_SHA256 ($want): o keystore do secret não é o oficial."
+              exit 1
+            fi
+          else
+            echo "::notice::BEZRA_CERT_SHA256 não definido: certificado do APK não conferido."
+          fi
       - name: Apagar a chave de assinatura
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
       - name: Testes (Kotlin + cruzado com Rust)
         id: tests
-        continue-on-error: true
+        # Sem continue-on-error: teste quebrado falha o job (e bloqueia a Release). O resumo
+        # abaixo roda mesmo assim, por causa do if: failure().
         working-directory: android
         env:
           BEZRA_PROBE: ${{ github.workspace }}/desktop/target/release/examples/probe
@@ -129,7 +162,7 @@ jobs:
           set -o pipefail
           ./gradlew --no-daemon testDebugUnitTest 2>&1 | tee ../gradle.log
       - name: Resumo do erro
-        if: failure() || steps.tests.outcome == 'failure'
+        if: failure()
         run: |
           [ -f gradle.log ] || exit 0
           msg=$(grep -E "What went wrong|FAILED|Exception|error:|e: " -A4 gradle.log | head -60 | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
@@ -177,13 +210,21 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile "$env:RUNNER_TEMP/pt.zip"
+          # Versão fixa, conferida por SHA-256 (o "latest" mudaria o binário sem aviso). Para atualizar:
+          # veja a versão estável em dl.google.com/android/repository/repository2-3.xml (canal channel-0)
+          # e troque a URL e o hash juntos.
+          $url = 'https://dl.google.com/android/repository/platform-tools_r37.0.3-win.zip'
+          $sha = '89d108360a3bf2924d3bea837239edaccc22fd6ff5befd3787c4348a9fe4f09d'
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP/pt.zip"
+          $got = (Get-FileHash "$env:RUNNER_TEMP/pt.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $sha) { Write-Output "::error::SHA-256 do platform-tools não confere ($got)"; exit 1 }
           Expand-Archive "$env:RUNNER_TEMP/pt.zip" -DestinationPath "$env:RUNNER_TEMP/pt"
           $pt = "$env:RUNNER_TEMP/pt/platform-tools"
-          # O pacote é baixado de dl.google.com por HTTPS; confere também a assinatura digital do adb.exe.
+          # Confere também a assinatura digital do adb.exe: tem de ser válida e do Google.
           $sig = Get-AuthenticodeSignature "$pt/adb.exe"
-          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Google') {
-            Write-Output "::warning::Assinatura do adb.exe não confirmada ($($sig.Status); $($sig.SignerCertificate.Subject))"
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=Google LLC(,|$)') {
+            Write-Output "::error::Assinatura do adb.exe inválida ($($sig.Status); $($sig.SignerCertificate.Subject))"
+            exit 1
           }
           Copy-Item "$pt/adb.exe", "$pt/AdbWinApi.dll", "$pt/AdbWinUsbApi.dll" desktop/src-tauri/resources/adb/
       - name: Câmera virtual (DLL da Bezra Cam)
@@ -205,8 +246,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
+          # Só o instalador NSIS é publicado. O MSI (por máquina) conflita com o atualizador NSIS (por
+          # usuário) e não roda os ganchos do NSIS (VB-CABLE, registro da Bezra Cam).
           Copy-Item (Get-ChildItem desktop/target/release/bundle/nsis/*.exe | Select-Object -First 1).FullName dist/BezraMic-Windows-Setup.exe
-          Copy-Item (Get-ChildItem desktop/target/release/bundle/msi/*.msi | Select-Object -First 1).FullName dist/BezraMic-Windows.msi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BezraMic-Windows
@@ -342,11 +384,15 @@ jobs:
     # Publica uma Release quando a versão do app (desktop/src-tauri/tauri.conf.json) ainda não tem uma:
     # basta subir a versão e enviar para main. Uma tag v* enviada à mão também publica.
     name: Publicar release
-    needs: [android, windows, linux, macos]
+    # Obrigatórios: testes (core, vcam), Android, Windows e Linux. O macOS (beta) é opcional: se
+    # falhar, a Release sai sem o .dmg e as notas avisam.
+    needs: [core, vcam, android, windows, linux, macos]
     if: >-
       !cancelled() && github.event_name == 'push'
       && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      && needs.core.result == 'success' && needs.vcam.result == 'success'
       && needs.windows.result == 'success' && needs.android.result == 'success'
+      && needs.linux.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Único job com escrita: cria a tag v<versão> e a Release pela API (gh), sem push do git.
@@ -359,6 +405,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          # Histórico e tags completos: a conferência de versão lê o versionCode da Release anterior.
+          fetch-depth: 0
       - name: Versão
         id: v
         env:
@@ -375,11 +423,47 @@ jobs:
           draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null || echo none)
           if [ "$draft" = "false" ]; then
             echo "Release $TAG já existe; nada a publicar."; echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            # Rascunho que sobrou de uma publicação interrompida: refaz do zero.
-            if [ "$draft" = "true" ]; then gh release delete "$TAG" --yes; fi
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          # Conferência antes de publicar: a mesma versão em todo lugar, versionCode crescente e
+          # seção no CHANGELOG. (desktop/package.json não entra: a versão dele não é usada.)
+          ver="${TAG#v}"
+          ok=true
+          tauri=$(jq -r .version desktop/src-tauri/tauri.conf.json)
+          cargo=$(awk '/^\[/ { sec = $0; next } sec == "[workspace.package]" && /^version *=/ { gsub(/[" ]/, "", $0); sub(/^version=/, ""); print; exit }' desktop/Cargo.toml)
+          gradle=android/app/build.gradle.kts
+          vname=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$gradle" | head -1)
+          vcode=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$gradle" | head -1)
+          echo "tag=$ver tauri.conf.json=$tauri Cargo.toml=$cargo versionName=$vname versionCode=$vcode"
+          for pair in "tauri.conf.json:$tauri" "desktop/Cargo.toml:$cargo" "versionName (Android):$vname"; do
+            if [ "${pair#*:}" != "$ver" ]; then
+              echo "::error::Versão de ${pair%%:*} (${pair#*:}) diferente da tag ($ver)"; ok=false
+            fi
+          done
+          if ! [[ "$vcode" =~ ^[0-9]+$ ]]; then
+            echo "::error::versionCode não encontrado em $gradle"; ok=false
+          else
+            # Release anterior: a maior tag vX.Y.Z abaixo desta (ordem de versão).
+            prev=$(git tag -l 'v[0-9]*' | grep -vxF "$TAG" | { cat; echo "$TAG"; } | sort -V | grep -xF -B1 "$TAG" | grep -vxF "$TAG" || true)
+            if [ -z "$prev" ]; then
+              echo "Nenhuma Release anterior: versionCode não comparado."
+            elif ! old=$(git show "$prev:$gradle" 2>/dev/null | sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' | head -1) || [ -z "$old" ]; then
+              echo "::warning::Sem versionCode em $prev:$gradle; comparação pulada."
+            elif [ "$vcode" -le "$old" ]; then
+              echo "::error::versionCode ($vcode) precisa ser maior que o de $prev ($old): o Android não instala por cima."; ok=false
+            else
+              echo "versionCode $vcode > $old ($prev)"
+            fi
+          fi
+          if ! grep -qF "## [$ver]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md não tem a seção \"## [$ver]\" (ela vira as notas da Release)"; ok=false
+          fi
+          [ "$ok" = true ] || exit 1
+
+          # Rascunho que sobrou de uma publicação interrompida: refaz do zero.
+          if [ "$draft" = "true" ]; then gh release delete "$TAG" --yes; fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.v.outputs.skip == 'false'
         with:
@@ -389,12 +473,11 @@ jobs:
         if: steps.v.outputs.skip == 'false'
         working-directory: dist
         run: |
-          for f in BezraMic-Windows-Setup.exe BezraMic-Windows.msi BezraMic-Android.apk; do
+          for f in BezraMic-Windows-Setup.exe BezraMic-Android.apk BezraMic-Linux.deb BezraMic-Linux.AppImage; do
             [ -s "$f" ] || { echo "::error::Faltou $f"; exit 1; }
           done
-          for f in BezraMic-Linux.deb BezraMic-Linux.AppImage BezraMic-macOS.dmg; do
-            [ -s "$f" ] || echo "::warning::$f não saiu nesta versão"
-          done
+          # O macOS (beta) é opcional; a falta dele vai para as notas da versão.
+          [ -s BezraMic-macOS.dmg ] || echo "::warning::BezraMic-macOS.dmg não saiu nesta versão"
           sha256sum BezraMic-* > SHA256SUMS.txt
           ls -la
           cat SHA256SUMS.txt
@@ -402,17 +485,35 @@ jobs:
         if: steps.v.outputs.skip == 'false'
         env:
           TAG: ${{ steps.v.outputs.tag }}
+          TEMP_KEY: ${{ needs.android.outputs.temp_key }}
         run: |
-          # Copia a seção "## [X.Y.Z]" do CHANGELOG.md; as notas automáticas do GitHub vêm depois.
+          # Avisos primeiro, depois a seção "## [X.Y.Z]" do CHANGELOG.md; as notas automáticas do
+          # GitHub vêm no fim.
           ver="${TAG#v}"
+          notes="$RUNNER_TEMP/notes.md"
+          : > "$notes"
+          if [ "$TEMP_KEY" = "true" ]; then
+            {
+              echo "> **Atenção (Android):** este APK foi assinado com uma chave temporária (o secret"
+              echo "> \`BEZRA_KEYSTORE_B64\` não estava configurado no build). A atualização pelo próprio app e a"
+              echo "> instalação por cima da versão anterior não funcionam: desinstale o app antigo antes de instalar."
+              echo
+            } >> "$notes"
+          fi
+          if ! [ -s dist/BezraMic-macOS.dmg ]; then
+            {
+              echo "> O build do macOS (beta) não saiu nesta versão; use o \`.dmg\` da versão anterior."
+              echo
+            } >> "$notes"
+          fi
           awk -v v="$ver" '
             /^## \[/ { if (on) exit; on = (index($0, "## [" v "]") == 1); next }
             /^\[[^]]+\]: / { if (on) exit }
-            on' CHANGELOG.md > "$RUNNER_TEMP/notes.md" 2>/dev/null || true
+            on' CHANGELOG.md >> "$notes"
           {
             echo
             echo "Confira os arquivos com \`sha256sum -c SHA256SUMS.txt\`."
-          } >> "$RUNNER_TEMP/notes.md"
+          } >> "$notes"
           cat "$RUNNER_TEMP/notes.md"
       - name: Publicar
         if: steps.v.outputs.skip == 'false'
