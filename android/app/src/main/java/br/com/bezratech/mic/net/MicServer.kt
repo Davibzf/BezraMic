@@ -60,8 +60,8 @@ class MicServer(
     private val threads = mutableListOf<Thread>()
     private val rnd = SecureRandom()
 
-    // proteção contra força bruta do PIN (vale para todas as conexões)
-    private val limiter = AuthLimiter()
+    // proteção contra força bruta do PIN: limite por IP de origem e um teto geral
+    private val limiter = AuthGuard()
 
     // Antes do PIN, ninguém é confiável: poucas conexões pendentes ao mesmo tempo e prazo
     // total para concluir o AUTH (o soTimeout vale por leitura: sem isso, quem manda um byte
@@ -120,6 +120,15 @@ class MicServer(
         watchdog?.shutdownNow()
         val ts = synchronized(threads) { threads.toList().also { threads.clear() } }
         ts.forEach { runCatching { it.join(300) } }
+    }
+
+    /**
+     * PIN trocado no celular: derruba o PC conectado (ele autenticou com o PIN antigo) e zera os
+     * bloqueios por PIN errado (as tentativas contra o PIN antigo não valem mais).
+     */
+    fun pinChanged() {
+        limiter.reset()
+        synchronized(this) { active }?.close("O PIN foi trocado no celular", Protocol.BYE_STOPPED)
     }
 
     private fun spawn(name: String, keep: Boolean = true, body: () -> Unit) {
@@ -207,7 +216,8 @@ class MicServer(
                 out.write(Protocol.authFail(Protocol.FAIL_VERSION, 0)); sock.close(); return
             }
             val currentPin = pin()
-            when (val r = limiter.attempt { Protocol.verifyClient(currentPin, nonceS, auth.nonce, auth.mac) }) {
+            val host = sock.inetAddress.hostAddress ?: "?"
+            when (val r = limiter.attempt(host) { Protocol.verifyClient(currentPin, nonceS, auth.nonce, auth.mac) }) {
                 is AuthLimiter.Result.Locked -> {
                     out.write(Protocol.authFail(Protocol.FAIL_LOCKED, r.retryAfterMs.toInt()))
                     if (r.justLocked) listener.onAuthFailed(((r.retryAfterMs + 999) / 1000).toInt())
@@ -322,7 +332,7 @@ class MicServer(
     /**
      * `"BZV1" ‖ u32 sessão ‖ mac_v` em até 5 s. Confere em tempo constante contra a sessão ativa;
      * se não confere, fecha sem responder. Um mac errado para a sessão certa conta como tentativa
-     * de PIN no [AuthLimiter] (sem isso, o canal de vídeo viraria um oráculo para adivinhar o PIN).
+     * de PIN no [AuthGuard] (sem isso, o canal de vídeo viraria um oráculo para adivinhar o PIN).
      */
     private fun handleVideo(sock: Socket) {
         val deadline = runCatching {
@@ -340,7 +350,7 @@ class MicServer(
             if (sess.closed || sess.sessionId != sid) return
             val expected = sess.videoMac ?: return
             val got = b.copyOfRange(8, 8 + Protocol.MAC_LEN)
-            when (val r = limiter.attempt { MessageDigest.isEqual(expected, got) }) {
+            when (val r = limiter.attempt(sock.inetAddress.hostAddress ?: "?") { MessageDigest.isEqual(expected, got) }) {
                 AuthLimiter.Result.Ok -> Unit
                 is AuthLimiter.Result.Locked -> {
                     if (r.justLocked) listener.onAuthFailed(((r.retryAfterMs + 999) / 1000).toInt())

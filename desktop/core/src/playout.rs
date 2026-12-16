@@ -218,7 +218,18 @@ impl State {
         let block_ms = self.block_peak / self.fmt.sample_rate as f64 * 1000.0;
         ms = ms.max(block_ms * 1.5 + 5.0);
         let ms = ms.clamp(10.0, 400.0);
-        self.target_samples = ms / 1000.0 * self.fmt.sample_rate as f64;
+        // o alvo nunca pode passar de ~75 % da capacidade: acima disso o descarte rápido
+        // (limitado a CAP-4 quadros) e o salto de janela brigariam com o próprio alvo
+        let cap_samples = (CAP * self.fmt.frame_samples) as f64;
+        self.target_samples = (ms / 1000.0 * self.fmt.sample_rate as f64).min(cap_samples * 0.75);
+    }
+
+    /// Depois de um descarte (salto na fila), força o próximo quadro real a entrar com o
+    /// crossfade da PLC a partir de `last_good`, em vez de uma emenda seca (estalo).
+    fn mark_splice(&mut self) {
+        if self.loss_run == 0 {
+            self.loss_run = 1;
+        }
     }
 
     /// Amostras disponíveis à frente do cursor de reprodução (inclui lacunas).
@@ -246,15 +257,32 @@ impl State {
             }
             return;
         }
-        if d as usize >= CAP {
-            // salto grande (celular reiniciou captura ou ficamos muito atrás): ressincroniza
+        if d as usize >= 4 * CAP {
+            // salto enorme (celular reiniciou captura): ressincroniza do zero. Mantém
+            // ganho/mudo e o estado da PLC, para que a ocultação faça fade-out do que
+            // estava tocando em vez de cortar seco
             log::debug!("jitter: ressincronizando (salto de {d} quadros)");
-            let keep_gain = (self.gain, self.muted);
+            let keep = (self.gain, self.muted, self.loss_run);
             self.clear();
-            (self.gain, self.muted) = keep_gain;
+            (self.gain, self.muted, self.loss_run) = keep;
             self.started = true;
             self.next_seq = seq;
             self.max_seq = seq;
+        } else if d as usize >= CAP {
+            // salto moderado (rajada depois de uma travada do Wi-Fi): desliza a janela só
+            // o necessário para caber `seq`, preservando o que já chegou dentro dela e o
+            // integrador de deriva; o controle depois apara a fila até o alvo
+            let new_next = seq.wrapping_sub(CAP as u32 - 1);
+            let skipped = new_next.wrapping_sub(self.next_seq);
+            log::debug!("jitter: deslizando janela ({skipped} quadros descartados)");
+            for sl in &mut self.slots {
+                if sl.valid && (sl.seq.wrapping_sub(new_next) as i32) < 0 {
+                    sl.valid = false;
+                }
+            }
+            self.next_seq = new_next;
+            st.dropped.fetch_add(skipped as u64, Relaxed);
+            self.mark_splice();
         }
         let slot = &mut self.slots[seq as usize % CAP];
         if slot.valid && slot.seq == seq {
@@ -397,7 +425,9 @@ impl State {
         } else {
             // descarte rápido se a fila cresceu muito (ex.: rajada após travada do Wi-Fi)
             let n = self.fmt.frame_samples as f64;
-            let limit = self.target_samples * 2.0 + 0.06 * self.fmt.sample_rate as f64;
+            // o limite nunca passa da capacidade (menos uma folga de 4 quadros): senão,
+            // com alvo alto, a fila estouraria antes e o push faria um salto de janela
+            let limit = (self.target_samples * 2.0 + 0.06 * self.fmt.sample_rate as f64).min(((CAP - 4) * self.fmt.frame_samples) as f64);
             if fill > limit {
                 let excess = ((fill - self.target_samples) / n).floor() as u32;
                 for _ in 0..excess {
@@ -406,6 +436,9 @@ impl State {
                     self.next_seq = self.next_seq.wrapping_add(1);
                 }
                 st.dropped.fetch_add(excess as u64, Relaxed);
+                if excess > 0 {
+                    self.mark_splice();
+                }
                 self.fill_lp = self.fill_samples();
             }
             // controlador PI sobre a ocupação filtrada (τ ≈ 0,4 s): o termo integral

@@ -3,7 +3,8 @@
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -67,13 +68,17 @@ pub struct ConnView {
     pub phone_notice: Option<String>,
     /// 1 = atenção, 2 = erro
     pub phone_notice_level: u8,
+    /// Motivo do erro para a interface agir (ex.: "bad_pin" = pedir o PIN de novo).
+    pub code: Option<String>,
+    /// Para tentar de novo após o erro: Wi-Fi = "ip:porta"; USB = serial.
+    pub retry_address: Option<String>,
 }
 
 /// Atualização do app (aparece como faixa no topo da janela).
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateView {
-    /// available | downloading | ready | installing | error
+    /// checking | available | downloading | ready | installing | error
     pub state: String,
     pub version: String,
     pub notes: String,
@@ -151,6 +156,8 @@ pub struct Snapshot {
     pub close_to_tray: bool,
     pub theme: String,
     pub shortcut: String,
+    /// O atalho global de mudo foi registrado (falso = outro programa já usa).
+    pub shortcut_ok: bool,
     pub outputs: Vec<String>,
     pub output_device: Option<String>,
     pub output: Option<OutputView>,
@@ -294,9 +301,13 @@ struct MediaInfo {
     error: Option<String>,
 }
 
+type SessionSlot = Option<(Session, Receiver<SessionEvent>)>;
+
 struct Inner {
     settings: Settings,
-    session: Option<(Session, Receiver<SessionEvent>)>,
+    session: SessionSlot,
+    /// Muda a cada troca de sessão: eventos de uma sessão antiga (já lidos da fila) são ignorados.
+    session_gen: u64,
     media_rx: Option<Receiver<MediaEvent>>,
     media: MediaInfo,
     /// Última seleção entregue à sessão (evita reenviar a mesma).
@@ -310,6 +321,9 @@ struct Inner {
     auto_mode: bool,
     reconnect_at: Option<Instant>,
     attempts: u32,
+    /// Falhas seguidas da conexão automática (sem nunca conectar) e quando tentar de novo.
+    auto_fails: u32,
+    auto_next: Option<Instant>,
     /// Quando a sessão atual ficou "conectada" (para detectar conexões que caem logo).
     connected_since: Option<Instant>,
     /// Quedas seguidas logo após conectar.
@@ -328,11 +342,43 @@ struct Inner {
     window_visible: bool,
 }
 
+impl Inner {
+    /// Tira a sessão atual (para parar fora da trava: parar espera as threads por alguns
+    /// segundos) e invalida os eventos dela que ainda estejam na fila.
+    fn take_session(&mut self) -> SessionSlot {
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.session.take()
+    }
+
+    /// Conexão automática falhou: espera 2, 4, 8… até 60 s antes de tentar de novo.
+    fn note_auto_fail(&mut self) {
+        self.auto_fails = self.auto_fails.saturating_add(1);
+        self.auto_next = Some(Instant::now() + auto_backoff(self.auto_fails));
+    }
+}
+
+/// Espera da conexão automática depois de `fails` falhas seguidas.
+fn auto_backoff(fails: u32) -> Duration {
+    Duration::from_secs((1u64 << fails.clamp(1, 6)).min(60))
+}
+
+/// Para uma sessão (espera as threads). Chame sem a trava `inner`.
+fn stop_session(old: SessionSlot) {
+    if let Some((s, _)) = old {
+        s.stop();
+    }
+}
+
 pub struct Engine {
     /// `None` no motor sem janela dos testes.
     app: Option<AppHandle>,
     settings_path: PathBuf,
     inner: Mutex<Inner>,
+    /// Serializa as gravações do `settings.json` (feitas fora da trava `inner`).
+    save_lock: Mutex<()>,
+    /// Uma verificação de atualização por vez.
+    update_busy: AtomicBool,
+    shortcut_ok: AtomicBool,
     playout: Arc<Playout>,
     audio: AudioEngine,
     discovery: Option<Discovery>,
@@ -593,6 +639,7 @@ impl Engine {
             inner: Mutex::new(Inner {
                 settings,
                 session: None,
+                session_gen: 0,
                 media_rx: None,
                 media: MediaInfo::default(),
                 applied: None,
@@ -604,6 +651,8 @@ impl Engine {
                 auto_mode,
                 reconnect_at: None,
                 attempts: 0,
+                auto_fails: 0,
+                auto_next: None,
                 connected_since: None,
                 flaps: 0,
                 last_reason: None,
@@ -617,6 +666,9 @@ impl Engine {
                 last_snapshot: None,
                 window_visible: true,
             }),
+            save_lock: Mutex::new(()),
+            update_busy: AtomicBool::new(false),
+            shortcut_ok: AtomicBool::new(true),
             playout,
             audio,
             discovery,
@@ -668,17 +720,41 @@ impl Engine {
     }
 
     fn check_update_once(&self) {
+        // a verificação periódica e o "Tentar de novo" não podem baixar duas vezes ao mesmo tempo
+        if self.update_busy.swap(true, SeqCst) {
+            return;
+        }
+        self.check_update_inner();
+        self.update_busy.store(false, SeqCst);
+    }
+
+    fn check_update_inner(&self) {
         {
             let g = self.inner.lock();
             if matches!(g.update.as_ref().map(|u| u.state.as_str()), Some("downloading" | "ready" | "installing")) {
                 return;
             }
         }
+        // o usuário pediu para tentar de novo: a faixa mostra "procurando" até sair o resultado
+        let checking = || self.inner.lock().update.as_ref().is_some_and(|u| u.state == "checking");
         let rel = match crate::updater::check() {
             Ok(Some(r)) => r,
-            Ok(None) => return,
+            Ok(None) => {
+                if checking() {
+                    self.inner.lock().update = None;
+                    self.schedule_emit();
+                }
+                return;
+            }
             Err(e) => {
                 log::info!("atualização: {e}");
+                // verificação em segundo plano sem faixa na tela: não incomoda (tenta de novo em 6 h)
+                if checking() {
+                    self.set_update(|u| {
+                        u.state = "error".into();
+                        u.message = Some("Não consegui procurar a atualização. Verifique a conexão com a internet e tente de novo mais tarde.".into());
+                    });
+                }
                 return;
             }
         };
@@ -761,8 +837,12 @@ impl Engine {
                 Ok(())
             }
             (Some("error"), _) => {
-                // tenta de novo
-                self.inner.lock().update = None;
+                // tenta de novo, mostrando "procurando" (antes a faixa sumia como se estivesse tudo certo)
+                self.set_update(|u| {
+                    u.state = "checking".into();
+                    u.message = None;
+                    u.progress = 0.0;
+                });
                 if let Some(me) = self.app.as_ref().map(|a| a.state::<Arc<Engine>>().inner().clone()) {
                     thread::spawn(move || me.check_update_once());
                 }

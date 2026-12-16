@@ -134,7 +134,8 @@ de 10 ms do protocolo. O celular continua mandando o áudio original. Quatro ní
 | 48651 | UDP | descoberta na rede |
 | 48652 | TCP | vídeo (desde 1.3.0) |
 
-O celular é o servidor e o PC só faz conexões de saída, então o Windows não pede regra de firewall. Pelo cabo USB, o
+O celular é o servidor e o PC só faz conexões de saída (o áudio UDP e a descoberta voltam como resposta a pacotes
+que o PC envia), então não é preciso abrir portas nem criar regra de entrada no firewall do PC. Pelo cabo USB, o
 PC encaminha pelo ADB tanto a 48650 quanto a 48652. Detalhes em [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
 ## Problemas comuns
@@ -193,7 +194,7 @@ O GitHub Actions (`.github/workflows/build.yml`) gera tudo a cada push:
 
 | Arquivo | Para |
 |---|---|
-| `BezraMic-Windows-Setup.exe` / `BezraMic-Windows.msi` | Windows (inclui o ADB oficial) |
+| `BezraMic-Windows-Setup.exe` | Windows (inclui o ADB oficial e a Bezra Cam; baixa e instala o VB-CABLE) |
 | `BezraMic-Android.apk` | Android |
 | `BezraMic-Linux.deb` / `BezraMic-Linux.AppImage` | Linux |
 | `BezraMic-macOS.dmg` | macOS (beta, universal) |
@@ -202,15 +203,27 @@ O GitHub Actions (`.github/workflows/build.yml`) gera tudo a cada push:
 Quando a versão em `desktop/src-tauri/tauri.conf.json` ainda não tem Release, o envio para `main` publica uma
 (`v<versão>`) com esses nomes fixos. Para lançar uma nova:
 
-1. suba a versão em `tauri.conf.json` (e `versionName`/`versionCode` no Android);
+1. suba a mesma versão em `desktop/src-tauri/tauri.conf.json`, `desktop/Cargo.toml` (`[workspace.package]`) e
+   `versionName` no Android, e aumente o `versionCode`;
 2. em [`CHANGELOG.md`](CHANGELOG.md), troque `[Não lançado]` por `[X.Y.Z] - AAAA-MM-DD`: essa seção vira as notas da Release;
 3. envie para `main`.
+
+Antes de publicar, o workflow confere que as três versões batem com a tag, que o `versionCode` é maior que o da
+Release anterior e que o CHANGELOG tem a seção da versão; se algo não bater, nada é publicado. A Release também
+exige que os testes (núcleo e câmera virtual) e os builds de Windows, Android e Linux passem; o macOS (beta) é
+opcional e, se falhar, as notas avisam.
+
+O APK oficial é assinado com o keystore do secret `BEZRA_KEYSTORE_B64` (com `BEZRA_KEYSTORE_PASSWORD`,
+`BEZRA_KEY_ALIAS` e `BEZRA_KEY_PASSWORD`). Defina também a variável `BEZRA_CERT_SHA256` (SHA-256 do certificado):
+o build falha se o APK sair assinado com outro certificado. Sem o keystore o build continua, mas com uma chave
+temporária, e as notas da Release avisam que a atualização pelo app não funciona nessa versão.
 
 A Release só fica pública depois que todos os arquivos foram enviados. O site aponta para
 `releases/latest/download/<arquivo>`, então cada nova versão já aparece nele sem mudar nada.
 
 O workflow segue boas práticas de cadeia de suprimentos: ações fixadas por SHA (atualizadas pelo Dependabot),
-token só de leitura exceto no job de publicação, checkout sem credenciais e o keystore apagado após o build.
+token só de leitura exceto no job de publicação, checkout sem credenciais, o keystore apagado após o build e o
+ADB baixado numa versão fixa, conferida por SHA-256 e pela assinatura digital do Google.
 
 ## Site
 

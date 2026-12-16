@@ -26,6 +26,14 @@ android {
         targetSdk = 35
         versionCode = 9
         versionName = "1.3.2"
+        // SHA-256 do certificado oficial de release (BEZRA_RELEASE_CERT_SHA256 ou -PBEZRA_RELEASE_CERT_SHA256).
+        // Com ele, a atualização pelo app recusa APK assinado por outra chave em vez de sugerir reinstalar.
+        // Vazio (builds locais/PR): mantém o comportamento antigo.
+        val releaseCert = (System.getenv("BEZRA_RELEASE_CERT_SHA256")
+            ?: project.findProperty("BEZRA_RELEASE_CERT_SHA256")?.toString()
+            ?: "").lowercase().filter { it in '0'..'9' || it in 'a'..'f' }
+        require(releaseCert.isEmpty() || releaseCert.length == 64) { "BEZRA_RELEASE_CERT_SHA256 precisa ter 64 dígitos hexadecimais" }
+        buildConfigField("String", "RELEASE_CERT_SHA256", "\"$releaseCert\"")
     }
 
     signingConfigs {

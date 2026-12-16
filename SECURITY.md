@@ -46,7 +46,9 @@ O Bezra Mic foi feito para uso em **redes de confiança** (casa, escritório) ou
 * **Microfone virtual no Windows:** o VB-CABLE é baixado do site oficial da VB-Audio e a assinatura digital do
   driver é conferida antes da instalação.
 * **Build:** os instaladores são gerados pelo GitHub Actions a partir do código público, com ações fixadas por SHA
-  e token de escrita só no passo que publica a Release.
+  e token de escrita só no passo que publica a Release. O ADB embutido no instalador do Windows vem de uma versão
+  fixa do pacote oficial do Google, conferida por SHA-256 e pela assinatura digital. A Release só sai se a
+  versão bater em todos os componentes, e o certificado do APK é conferido contra o oficial.
 
 ### Limites conhecidos (não são falhas)
 

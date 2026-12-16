@@ -1,4 +1,6 @@
-# Mantém as ações do GitHub (fixadas por SHA no build.yml) atualizadas, com um PR por semana.
+# Mantém as dependências atualizadas com poucos PRs: as ações do GitHub (fixadas por SHA no build.yml)
+# e as bibliotecas do PC (Cargo e npm) e do Android (Gradle), uma vez por semana. Atualizações
+# menores e de correção vêm agrupadas num PR por ecossistema; as maiores vêm separadas.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -10,3 +12,39 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: "CI"
+
+  - package-ecosystem: cargo
+    directory: /desktop
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-menores:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    commit-message:
+      prefix: "PC"
+
+  - package-ecosystem: npm
+    directory: /desktop
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      npm-menores:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    commit-message:
+      prefix: "PC"
+
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      gradle-menores:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    commit-message:
+      prefix: "Android"
