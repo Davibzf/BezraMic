@@ -42,9 +42,12 @@ import java.net.NetworkInterface
 
 /**
  * Serviço em primeiro plano (tipo microfone, e câmera quando permitida): mantém o servidor ativo
- * com a tela apagada, segura Wi-Fi em modo de baixa latência e só liga o microfone e a câmera
- * enquanto um PC estiver conectado e pedir — os indicadores do Android aparecem só durante a
- * transmissão.
+ * com a tela apagada e só liga o microfone e a câmera enquanto um PC estiver conectado e pedir —
+ * os indicadores do Android aparecem só durante a transmissão.
+ *
+ * Bateria: aguardando conexão, segura só o MulticastLock (descoberta na rede). O Wi-Fi em modo de
+ * baixa latência e o WakeLock entram só com um PC conectado; o relógio de 1 s também para quando
+ * não há nada para acompanhar (sem sessão e sem bloqueio por PIN contando).
  *
  * Android 14+: a câmera só pode ser aberta em segundo plano se o serviço foi iniciado (com o app
  * na tela) já com o tipo câmera. Por isso o tipo entra no startForeground sempre que a permissão
@@ -78,6 +81,8 @@ class MicService : Service(), MicServer.Listener {
             ACTION_SETTINGS -> { applySettings(); return START_NOT_STICKY }
             ACTION_CAMERA_GRANTED -> { cameraGranted(); return START_NOT_STICKY }
             ACTION_SWITCH_CAMERA -> { video?.switchCamera(); return START_NOT_STICKY }
+            ACTION_PIN_CHANGED -> { pinChanged(); return START_NOT_STICKY }
+            ACTION_REFRESH -> { refreshAddresses(); return START_NOT_STICKY }
         }
         if (server != null) return START_NOT_STICKY
         MicState.init(this)
@@ -95,7 +100,9 @@ class MicService : Service(), MicServer.Listener {
             stopSelf()
             return START_NOT_STICKY
         }
-        acquireLocks()
+        acquireDiscoveryLock()
+        // ganho ao vivo enquanto o usuário arrasta o controle (sem gravar nem reiniciar nada)
+        MicState.gainPreview = { db -> capture?.setGainDb(db) }
         lastSettings = MicState.settings.value
         if (hasCamera) {
             video = runCatching { VideoController(this) { v -> videoChanged(v) } }
@@ -115,7 +122,6 @@ class MicService : Service(), MicServer.Listener {
         s.start()
         refreshAddresses()
         watchNetwork()
-        main.post(ticker)
         return START_NOT_STICKY
     }
 
@@ -185,6 +191,8 @@ class MicService : Service(), MicServer.Listener {
         if (server == null || session.closed) return
         this.session = session
         streamStart = System.currentTimeMillis()
+        acquireStreamLocks()
+        ensureTicker()
         // sessão nova começa só com áudio, como nas versões anteriores
         video?.bind(session)
         MicState.update { it.copy(audioOn = true) }
@@ -243,6 +251,7 @@ class MicService : Service(), MicServer.Listener {
         capture?.stop()
         capture = null
         session = null
+        releaseStreamLocks()
         MicState.setLevel(0f)
         val lasted = System.currentTimeMillis() - streamStart
         if (server != null) {
@@ -268,6 +277,8 @@ class MicService : Service(), MicServer.Listener {
                 else "Um computador tentou conectar com o PIN errado.",
             )
         }
+        // a contagem do bloqueio na tela precisa do relógio de 1 s
+        if (lockedSeconds > 0) main.post { ensureTicker() }
     }
 
     override fun onServerError(message: String) {
@@ -276,6 +287,13 @@ class MicService : Service(), MicServer.Listener {
     }
 
     // ------------------------------------------------------------- ações
+
+    /** "Novo PIN": derruba o PC conectado com o PIN antigo e zera os bloqueios por PIN errado. */
+    private fun pinChanged() {
+        server?.pinChanged()
+        MicState.update { it.copy(lockedSeconds = 0, error = null) }
+        updateNotification()
+    }
 
     private fun setMuted(muted: Boolean) {
         MicState.update { it.copy(muted = muted) }
@@ -312,9 +330,18 @@ class MicService : Service(), MicServer.Listener {
     }
 
     private var tick = 0
+    private var tickerOn = false
+
+    /** Liga o relógio de 1 s (se já não estiver rodando). Só na thread principal. */
+    private fun ensureTicker() {
+        if (tickerOn || server == null) return
+        tickerOn = true
+        main.postDelayed(ticker, 1000)
+    }
+
     private val ticker = object : Runnable {
         override fun run() {
-            if (server == null) return
+            if (server == null) { tickerOn = false; return }
             tick++
             if (session != null) {
                 MicState.update { it.copy(streamedSeconds = (System.currentTimeMillis() - streamStart) / 1000) }
@@ -326,6 +353,9 @@ class MicService : Service(), MicServer.Listener {
             if (tick % 5 == 0) refreshAddresses()
             // PIN novo ou IP mudou: a notificação acompanha
             if (notificationKey() != shownKey) updateNotification()
+            // ocioso (sem PC e sem bloqueio contando): para; conexão, PIN errado ou PIN novo religam.
+            // Mudanças de rede seguem chegando por watchNetwork().
+            if (session == null && MicState.ui.value.lockedSeconds <= 0) { tickerOn = false; return }
             main.postDelayed(this, 1000)
         }
     }
@@ -348,6 +378,8 @@ class MicService : Service(), MicServer.Listener {
         }
         list.sortBy { if (it.label == "Wi-Fi") 0 else 1 }
         if (list != MicState.ui.value.addresses) MicState.update { it.copy(addresses = list) }
+        // sem o relógio de 1 s (ocioso), a notificação acompanha o IP por aqui
+        if (server != null && notificationKey() != shownKey) updateNotification()
     }
 
     private fun watchNetwork() {
@@ -359,21 +391,38 @@ class MicService : Service(), MicServer.Listener {
         runCatching { cm.registerDefaultNetworkCallback(cb); netCallback = cb }
     }
 
-    // Sem timeout de propósito: o servidor precisa responder com a tela apagada enquanto o serviço
-    // estiver ligado; os travamentos são soltos em shutdown() (Parar, erro ou onDestroy).
+    /** Aguardando conexão: só a descoberta na rede (o PC acha o celular sozinho). */
+    private fun acquireDiscoveryLock() {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        if (multicastLock == null) multicastLock = wm.createMulticastLock("BezraMic:discovery").apply { setReferenceCounted(false) }
+        runCatching { multicastLock?.acquire() }
+    }
+
+    // Sem timeout de propósito: a transmissão precisa seguir com a tela apagada enquanto o PC
+    // estiver conectado; os travamentos são soltos quando ele desconecta e em shutdown().
     @SuppressLint("WakelockTimeout")
-    private fun acquireLocks() {
+    private fun acquireStreamLocks() {
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         @Suppress("DEPRECATION")
         val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        wifiLock = wm.createWifiLock(mode, "BezraMic:wifi").apply { setReferenceCounted(false); acquire() }
-        multicastLock = wm.createMulticastLock("BezraMic:discovery").apply { setReferenceCounted(false); acquire() }
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BezraMic:stream").apply { setReferenceCounted(false); acquire() }
+        if (wifiLock == null) wifiLock = wm.createWifiLock(mode, "BezraMic:wifi").apply { setReferenceCounted(false) }
+        runCatching { wifiLock?.acquire() }
+        if (wakeLock == null) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BezraMic:stream").apply { setReferenceCounted(false) }
+        }
+        runCatching { wakeLock?.acquire() }
+    }
+
+    private fun releaseStreamLocks() {
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
     }
 
     private fun shutdown() {
         main.removeCallbacks(ticker)
+        tickerOn = false
+        MicState.gainPreview = null
         capture?.stop()
         capture = null
         video?.release()
@@ -383,9 +432,8 @@ class MicService : Service(), MicServer.Listener {
         session = null
         netCallback?.let { cb -> runCatching { (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(cb) } }
         netCallback = null
-        runCatching { wifiLock?.release() }
-        runCatching { multicastLock?.release() }
-        runCatching { wakeLock?.release() }
+        releaseStreamLocks()
+        runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
         MicState.setLevel(0f)
         MicState.update { it.copy(phase = Phase.OFF, clientName = null, clientAddress = null, transport = null, streamedSeconds = 0, video = VideoUi(), audioOn = true) }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -472,6 +520,8 @@ class MicService : Service(), MicServer.Listener {
         const val ACTION_SETTINGS = "br.com.bezratech.mic.SETTINGS"
         const val ACTION_CAMERA_GRANTED = "br.com.bezratech.mic.CAMERA_GRANTED"
         const val ACTION_SWITCH_CAMERA = "br.com.bezratech.mic.SWITCH_CAMERA"
+        const val ACTION_PIN_CHANGED = "br.com.bezratech.mic.PIN_CHANGED"
+        const val ACTION_REFRESH = "br.com.bezratech.mic.REFRESH"
 
         fun start(ctx: Context) = ContextCompat.startForegroundService(ctx, Intent(ctx, MicService::class.java).setAction(ACTION_START))
         fun send(ctx: Context, action: String) {

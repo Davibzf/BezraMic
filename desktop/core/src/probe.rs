@@ -172,13 +172,16 @@ pub fn run_video_probe(a: &ProbeArgs, log: &mut dyn FnMut(&str)) -> ProbeReport 
         rep
     };
     let playout = Arc::new(Playout::new(StreamFormat { sample_rate: 48000, frame_samples: 480 }, LatencyProfile::Balanced));
+    // a sonda é rodada à mão: em loopback (USB) quem a roda já fez o `adb forward` do vídeo,
+    // então o túnel conta como confirmado (a sessão recusaria o padrão em loopback)
+    let video_addr = a.video_addr.or_else(|| a.addr.ip().is_loopback().then(|| SocketAddr::new(a.addr.ip(), crate::protocol::VIDEO_PORT)));
     let (tx, rx) = mpsc::channel();
     let (mtx, mrx) = mpsc::channel();
     let s = Session::start_with_media(
         ConnectParams { addr: a.addr, pin: a.pin.clone(), transport: a.transport, client_name: "video_probe".into() },
         playout.clone(),
         tx,
-        MediaOptions { events: Some(mtx), video_addr: a.video_addr, video: VideoOptions { decode: a.decode, ..Default::default() }, ..Default::default() },
+        MediaOptions { events: Some(mtx), video_addr, video: VideoOptions { decode: a.decode, ..Default::default() }, ..Default::default() },
     );
     // "placa de som" de mentira: consome o áudio em tempo real
     let audio_stop = Arc::new(AtomicBool::new(false));

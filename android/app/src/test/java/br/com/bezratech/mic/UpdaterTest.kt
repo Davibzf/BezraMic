@@ -34,4 +34,15 @@ class UpdaterTest {
         val f = File.createTempFile("bzmic", ".bin").apply { writeText("abc"); deleteOnExit() }
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", Updater.sha256Hex(f))
     }
+
+    @Test
+    fun pinnedReleaseCert() {
+        val official = "a".repeat(64)
+        val other = "b".repeat(64)
+        // sem certificado fixado: decide a comparação com o app instalado
+        assertTrue(Updater.matchesPinnedCert(setOf(other), pinned = ""))
+        assertTrue(Updater.matchesPinnedCert(setOf(other, official.uppercase()), pinned = official))
+        assertFalse(Updater.matchesPinnedCert(setOf(other), pinned = official))
+        assertFalse(Updater.matchesPinnedCert(emptySet(), pinned = official))
+    }
 }

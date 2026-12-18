@@ -122,7 +122,8 @@ jobs:
           BEZRA_KEY_PASSWORD: ${{ secrets.BEZRA_KEYSTORE_B64 != '' && secrets.BEZRA_KEY_PASSWORD || 'android' }}
           # SHA-256 do certificado oficial (variável ou secret do repositório; pode estar vazio). O app
           # usa o valor (buildConfigField) para conferir a assinatura dos APKs de atualização.
-          BEZRA_RELEASE_CERT_SHA256: ${{ vars.BEZRA_CERT_SHA256 || secrets.BEZRA_CERT_SHA256 }}
+          # só fixa o certificado oficial quando o APK é assinado com a chave oficial (com chave temporária, fixar quebraria a atualização)
+          BEZRA_RELEASE_CERT_SHA256: ${{ steps.key.outputs.temp_key == 'false' && (vars.BEZRA_CERT_SHA256 || secrets.BEZRA_CERT_SHA256) || '' }}
         run: |
           chmod +x gradlew
           set -o pipefail

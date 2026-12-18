@@ -84,8 +84,13 @@ impl Default for MediaSelection {
 pub struct MediaOptions {
     /// Canal para os [`MediaEvent`] (separado dos [`SessionEvent`]).
     pub events: Option<Sender<MediaEvent>>,
-    /// Endereço do canal de vídeo. `None` = IP do controle : [`VIDEO_PORT`] (Wi-Fi: o celular;
-    /// USB: `127.0.0.1:48652`, que exige `adb forward tcp:48652 tcp:48652`).
+    /// Endereço do canal de vídeo. `None` = IP do controle : [`VIDEO_PORT`] (Wi-Fi: o celular).
+    ///
+    /// Segurança: com o controle em loopback (USB, pelo `adb forward`), o padrão **não** é
+    /// usado — `127.0.0.1:48652` só leva ao celular se o túnel do vídeo foi aberto; sem ele,
+    /// qualquer processo local poderia ocupar a porta e receber o `VIDEO_HELLO`. Nesse caso
+    /// o vídeo fica desligado (com [`MediaEvent::VideoError`]) até o chamador confirmar o
+    /// túnel passando o endereço explicitamente (veja [`MediaOptions::usb_tunnel_video_addr`]).
     pub video_addr: Option<SocketAddr>,
     /// Seleção aplicada assim que conectar (reconexões: passe a escolha atual do usuário).
     pub selection: Option<MediaSelection>,
@@ -94,6 +99,27 @@ pub struct MediaOptions {
     /// precisarem assinar de novo. `None` = um novo por sessão.
     pub hub: Option<Arc<VideoHub>>,
 }
+
+impl MediaOptions {
+    /// Endereço do vídeo pelo túnel USB (`adb forward tcp:48652 tcp:48652`). Passe em
+    /// [`MediaOptions::video_addr`] **só** depois de confirmar que o forward do vídeo deu certo.
+    pub fn usb_tunnel_video_addr() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], VIDEO_PORT))
+    }
+}
+
+/// Endereço do canal de vídeo para esta conexão: o explícito, se houver; senão o IP do
+/// controle : [`VIDEO_PORT`], exceto em loopback (USB sem túnel de vídeo confirmado).
+fn resolve_video_addr(explicit: Option<SocketAddr>, control: SocketAddr) -> Option<SocketAddr> {
+    match explicit {
+        Some(a) => Some(a),
+        None if control.ip().is_loopback() => None,
+        None => Some(SocketAddr::new(control.ip(), VIDEO_PORT)),
+    }
+}
+
+/// Mensagem quando o vídeo é recusado por falta de túnel confirmado.
+const NO_TUNNEL_MSG: &str = "túnel do vídeo pelo cabo não confirmado: vídeo desligado por segurança (reconecte o USB ou use o Wi-Fi)";
 
 /// O que se sabe da mídia do celular agora.
 #[derive(Debug, Clone, Default)]
@@ -168,7 +194,8 @@ pub struct Session {
 struct ConnKeys {
     session_id: u32,
     mac_v: [u8; MAC_LEN],
-    video_addr: SocketAddr,
+    /// `None`: vídeo recusado (loopback sem túnel confirmado).
+    video_addr: Option<SocketAddr>,
 }
 
 #[derive(Default)]
@@ -219,6 +246,14 @@ impl MediaCtl {
 
     /// Sessão autenticada.
     fn on_connected(&self, keys: ConnKeys, cap_video: bool) {
+        let old = self.on_connected_locked(keys, cap_video);
+        // para o cliente antigo (se houver) fora da trava
+        if let Some(c) = old {
+            c.stop();
+        }
+    }
+
+    fn on_connected_locked(&self, keys: ConnKeys, cap_video: bool) -> Option<VideoClient> {
         let mut st = self.state.lock();
         st.conn = Some(keys);
         st.cap_video = Some(cap_video);
@@ -227,12 +262,12 @@ impl MediaCtl {
             if st.desired.as_ref().is_some_and(|d| d.video) {
                 log::warn!("o celular não tem CAP_VIDEO: seguindo só com áudio");
             }
-            return;
+            return None;
         }
         send_ctrl(&self.writer, &Message::MediaQuery);
-        if let Some(sel) = st.desired.clone() {
-            let _ = self.apply(&mut st, &sel);
-        }
+        let sel = st.desired.clone()?;
+        let (_, old) = self.apply(&mut st, &sel);
+        old
     }
 
     fn on_disconnected(&self) {
@@ -250,31 +285,48 @@ impl MediaCtl {
     }
 
     /// Envia o `MEDIA_SET` e liga/desliga o canal de vídeo. Chamado com o estado travado.
-    fn apply(&self, st: &mut MediaState, sel: &MediaSelection) -> Result<(), MediaError> {
-        let Some(keys) = st.conn.clone() else { return Ok(()) };
+    ///
+    /// Devolve também o cliente de vídeo a encerrar: o chamador o para **depois** de soltar a
+    /// trava (`stop()` espera as threads, e a de rede pode estar no meio de um connect).
+    fn apply(&self, st: &mut MediaState, sel: &MediaSelection) -> (Result<(), MediaError>, Option<VideoClient>) {
+        let Some(keys) = st.conn.clone() else { return (Ok(()), None) };
         if st.cap_video != Some(true) {
-            return if sel.video { Err(MediaError::Unsupported) } else { Ok(()) };
+            return (if sel.video { Err(MediaError::Unsupported) } else { Ok(()) }, None);
         }
-        if sel.video && st.client.is_none() {
+        let mut refused = None;
+        let mut sel = sel.clone();
+        if sel.video && keys.video_addr.is_none() {
+            // USB sem túnel do vídeo confirmado: pede só o áudio e avisa
+            log::warn!("vídeo: {NO_TUNNEL_MSG}");
+            self.emit(MediaEvent::VideoError(NO_TUNNEL_MSG.into()));
+            sel.video = false;
+            refused = Some(MediaError::Start(NO_TUNNEL_MSG.into()));
+        }
+        if let (true, None, Some(addr)) = (sel.video, st.client.as_ref(), keys.video_addr) {
             // abre o canal antes do MEDIA_SET: o VIDEO_CONFIG + quadro-chave do codificador
             // novo encontram o canal pronto
             self.hub.stats.reset();
-            let params = VideoChannelParams { addr: keys.video_addr, session_id: keys.session_id, mac_v: keys.mac_v, options: self.opts };
-            let c = VideoClient::start(params, self.hub.clone(), self.clock.clone(), self.keyframe.clone(), self.streaming.clone(), self.events.clone())
-                .map_err(|e| MediaError::Start(e.to_string()))?;
-            st.client = Some(c);
-        }
-        if !send_ctrl(&self.writer, &Message::MediaSet(sel.to_msg())) {
-            return Err(MediaError::SendFailed);
-        }
-        if !sel.video {
-            if let Some(c) = st.client.take() {
-                c.stop();
+            let params = VideoChannelParams { addr, session_id: keys.session_id, mac_v: keys.mac_v, options: self.opts };
+            match VideoClient::start(params, self.hub.clone(), self.clock.clone(), self.keyframe.clone(), self.streaming.clone(), self.events.clone()) {
+                Ok(c) => st.client = Some(c),
+                Err(e) => return (Err(MediaError::Start(e.to_string())), None),
             }
+        }
+        let sent = send_ctrl(&self.writer, &Message::MediaSet(sel.to_msg()));
+        let mut old = None;
+        if !sel.video {
+            old = st.client.take();
             self.streaming.store(false, Relaxed);
             self.hub.clear();
         }
-        Ok(())
+        let res = if !sent {
+            Err(MediaError::SendFailed)
+        } else if let Some(e) = refused {
+            Err(e)
+        } else {
+            Ok(())
+        };
+        (res, old)
     }
 
     fn on_status(&self, v: VideoStatus) {
@@ -351,14 +403,25 @@ impl Session {
     /// `CAP_VIDEO`, pedir vídeo devolve [`MediaError::Unsupported`] e nada é enviado.
     ///
     /// Pode ser chamado de qualquer thread; ao desligar o vídeo espera as threads de vídeo
-    /// terminarem (poucos ms: o socket é fechado na hora).
+    /// terminarem (poucos ms: o socket é fechado na hora e um connect pendente desiste em
+    /// até ~250 ms). A espera acontece fora da trava da mídia: a interface (que lê
+    /// [`Session::phone_media`]) não fica presa.
+    ///
+    /// Com USB sem túnel do vídeo confirmado (veja [`MediaOptions::video_addr`]), pedir vídeo
+    /// devolve [`MediaError::Start`] e só o áudio é pedido ao celular.
     pub fn set_media(&self, sel: MediaSelection) -> Result<(), MediaError> {
-        let mut st = self.media.state.lock();
-        st.desired = Some(sel.clone());
-        if st.cap_video == Some(false) && sel.video {
-            return Err(MediaError::Unsupported);
+        let (res, old) = {
+            let mut st = self.media.state.lock();
+            st.desired = Some(sel.clone());
+            if st.cap_video == Some(false) && sel.video {
+                return Err(MediaError::Unsupported);
+            }
+            self.media.apply(&mut st, &sel)
+        };
+        if let Some(c) = old {
+            c.stop();
         }
-        self.media.apply(&mut st, &sel)
+        res
     }
 
     /// Pede de novo a lista de câmeras (`MEDIA_QUERY`); a resposta chega como
@@ -587,7 +650,7 @@ fn run(
         ConnKeys {
             session_id: ok.session_id,
             mac_v: auth::video_mac(&pin, &hello.nonce, &nonce_c, ok.session_id),
-            video_addr: media.video_addr.unwrap_or_else(|| SocketAddr::new(p.addr.ip(), VIDEO_PORT)),
+            video_addr: resolve_video_addr(media.video_addr, p.addr),
         },
         cap_video,
     );
@@ -735,11 +798,53 @@ fn accept_udp(pkt: &[u8], from: SocketAddr, peer: SocketAddr, session: u32) -> O
     (u32::from_le_bytes(*sid) == session && body.len() >= 5).then_some(body)
 }
 
+/// Buffer de recepção UDP: o maior datagrama possível (alocado uma vez). Assim nenhum
+/// datagrama é truncado nem vira erro (o Windows devolve `WSAEMSGSIZE` como `Err` quando o
+/// buffer é menor que o datagrama), e o tamanho é checado depois.
+const UDP_RECV_BUF: usize = 64 * 1024;
+/// No máximo uma pausa por erro inesperado a cada intervalo destes.
+const UDP_ERR_PAUSE_EVERY: Duration = Duration::from_millis(500);
+
+/// O que fazer com um erro de `recv_from`.
+#[derive(Debug, PartialEq, Eq)]
+enum UdpErr {
+    /// Prazo da leitura: normal, volta ao laço.
+    Timeout,
+    /// Erro "de datagrama" (ICMP de porta fechada, datagrama grande demais): ignora sem
+    /// pausa — senão um atacante na rede mandando lixo faria o áudio passar fome.
+    Ignore,
+    /// Inesperado: pausa curta (limitada) para não girar a CPU.
+    Other,
+}
+
+fn classify_udp_err(e: &std::io::Error) -> UdpErr {
+    match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => UdpErr::Timeout,
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused | ErrorKind::ConnectionAborted | ErrorKind::Interrupted => UdpErr::Ignore,
+        _ if is_msg_size(e) => UdpErr::Ignore,
+        _ => UdpErr::Other,
+    }
+}
+
+/// `WSAEMSGSIZE` (Windows) / `EMSGSIZE` (Unix): datagrama maior que o buffer.
+fn is_msg_size(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    let code = 10040;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let code = 90;
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    let code = 40;
+    #[cfg(not(any(windows, unix)))]
+    let code = i32::MIN;
+    e.raw_os_error() == Some(code)
+}
+
 fn udp_loop(sock: &UdpSocket, peer: SocketAddr, session: u32, frame_bytes: usize, stop: &AtomicBool, playout: &Playout, net: &NetStats) {
     let punch = punch_packet(session);
     let mut last_punch: Option<Instant> = None;
-    // +1: um datagrama maior que o máximo válido é detectado (e descartado) em vez de truncado
-    let mut buf = vec![0u8; max_udp_packet(frame_bytes) + 1];
+    let max_pkt = max_udp_packet(frame_bytes);
+    let mut buf = vec![0u8; UDP_RECV_BUF.max(max_pkt + 1)];
+    let mut last_pause: Option<Instant> = None;
     while !stop.load(Relaxed) {
         if last_punch.is_none_or(|t| t.elapsed() >= PUNCH_EVERY) {
             last_punch = Some(Instant::now());
@@ -747,7 +852,8 @@ fn udp_loop(sock: &UdpSocket, peer: SocketAddr, session: u32, frame_bytes: usize
         }
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
-                if n >= buf.len() {
+                // maior que o máximo válido: descarta (sem truncar)
+                if n > max_pkt {
                     continue;
                 }
                 let Some(body) = accept_udp(&buf[..n], from, peer, session) else { continue };
@@ -755,12 +861,22 @@ fn udp_loop(sock: &UdpSocket, peer: SocketAddr, session: u32, frame_bytes: usize
                 net.packets.fetch_add(1, Relaxed);
                 feed_audio(body, frame_bytes, playout);
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) => {
+            Err(e) => match classify_udp_err(&e) {
+                UdpErr::Timeout => {}
                 // Windows devolve ConnectionReset (ICMP) se o celular ainda não abriu a porta
-                log::trace!("udp: {e}");
-                thread::sleep(Duration::from_millis(20));
-            }
+                UdpErr::Ignore => log::trace!("udp: {e}"),
+                UdpErr::Other => {
+                    log::trace!("udp: {e}");
+                    // pausa "de verdade" no máximo uma vez a cada 500 ms; no resto só cede a
+                    // CPU (um erro persistente não pode girar o laço a 100 %)
+                    if last_pause.is_none_or(|t| t.elapsed() >= UDP_ERR_PAUSE_EVERY) {
+                        last_pause = Some(Instant::now());
+                        thread::sleep(Duration::from_millis(20));
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            },
         }
     }
 }
@@ -794,6 +910,90 @@ mod tests {
         let frame = vec![0u8; fb];
         build_audio(&mut pkt, 1, Some(&frame), Some(Some(&frame)));
         assert_eq!(pkt.len(), max_udp_packet(fb));
+    }
+
+    #[test]
+    fn loopback_default_video_addr_is_refused() {
+        let lo: SocketAddr = "127.0.0.1:48650".parse().unwrap();
+        let lan: SocketAddr = "192.168.0.10:48650".parse().unwrap();
+        assert_eq!(resolve_video_addr(None, lo), None, "USB sem túnel confirmado: sem vídeo");
+        assert_eq!(resolve_video_addr(None, "[::1]:48650".parse().unwrap()), None);
+        assert_eq!(resolve_video_addr(Some(MediaOptions::usb_tunnel_video_addr()), lo), Some("127.0.0.1:48652".parse().unwrap()));
+        assert_eq!(resolve_video_addr(None, lan), Some("192.168.0.10:48652".parse().unwrap()));
+    }
+
+    /// Sessão em loopback sem endereço de vídeo explícito: pedir vídeo é recusado (erro +
+    /// evento), nenhum canal de vídeo é aberto e o áudio segue.
+    #[test]
+    fn usb_without_tunnel_refuses_video() {
+        let phone = crate::sim::FakePhone::start(crate::sim::SimConfig::default()).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], phone.addr.port()));
+        let p = Arc::new(Playout::new(StreamFormat { sample_rate: 48000, frame_samples: 480 }, crate::playout::LatencyProfile::Ultra));
+        let (tx, rx) = mpsc::channel();
+        let (mtx, mrx) = mpsc::channel();
+        let s = Session::start_with_media(
+            ConnectParams { addr, pin: "123456".into(), transport: Transport::Tcp, client_name: "t".into() },
+            p,
+            tx,
+            MediaOptions { events: Some(mtx), ..Default::default() },
+        );
+        while !matches!(rx.recv_timeout(Duration::from_secs(5)).expect("conectar"), SessionEvent::Connected(_)) {}
+        let dl = Instant::now() + Duration::from_secs(5);
+        while s.phone_media().cap_video.is_none() {
+            assert!(Instant::now() < dl);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut sel = MediaSelection::audio_only();
+        sel.video = true;
+        assert!(matches!(s.set_media(sel), Err(MediaError::Start(_))));
+        assert!(!s.phone_media().video_channel_running);
+        assert!(mrx.try_iter().any(|e| matches!(e, MediaEvent::VideoError(_))));
+        s.stop();
+    }
+
+    #[test]
+    fn udp_error_classification() {
+        use std::io::Error;
+        assert_eq!(classify_udp_err(&Error::from(ErrorKind::WouldBlock)), UdpErr::Timeout);
+        assert_eq!(classify_udp_err(&Error::from(ErrorKind::ConnectionReset)), UdpErr::Ignore);
+        #[cfg(windows)]
+        assert_eq!(classify_udp_err(&Error::from_raw_os_error(10040)), UdpErr::Ignore);
+        #[cfg(target_os = "linux")]
+        assert_eq!(classify_udp_err(&Error::from_raw_os_error(90)), UdpErr::Ignore);
+        assert_eq!(classify_udp_err(&Error::other("x")), UdpErr::Other);
+    }
+
+    /// Datagramas enormes (lixo de um atacante na rede) são descartados sem atrasar o áudio
+    /// válido que vem logo depois.
+    #[test]
+    fn oversized_datagrams_are_dropped_quickly() {
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx_sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = tx_sock.local_addr().unwrap();
+        let to = rx_sock.local_addr().unwrap();
+        let fb = 480 * 2;
+        let p = Arc::new(Playout::new(StreamFormat { sample_rate: 48000, frame_samples: 480 }, crate::playout::LatencyProfile::Ultra));
+        let net = Arc::new(NetStats::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (p2, n2, s2) = (p.clone(), net.clone(), stop.clone());
+        let h = thread::spawn(move || udp_loop(&rx_sock, peer, 7, fb, &s2, &p2, &n2));
+        let junk = vec![0u8; 60_000];
+        for _ in 0..200 {
+            let _ = tx_sock.send_to(&junk, to);
+        }
+        let frame = vec![0u8; fb];
+        let mut pkt = 7u32.to_le_bytes().to_vec();
+        build_audio(&mut pkt, 1, Some(&frame), None);
+        tx_sock.send_to(&pkt, to).unwrap();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while net.packets.load(Relaxed) == 0 {
+            assert!(Instant::now() < dl, "pacote válido não chegou");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(net.packets.load(Relaxed), 1);
+        stop.store(true, Relaxed);
+        h.join().unwrap();
     }
 
     /// Um "celular" que manda o cabeçalho do HELLO e fica pingando um byte por vez não pode

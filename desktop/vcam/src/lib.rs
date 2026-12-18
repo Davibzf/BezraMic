@@ -33,7 +33,7 @@ pub mod linux;
 #[cfg(windows)]
 mod windows;
 
-pub use convert::{bgr24_to_yuyv, fit, to_bgr24, Compositor, Fit, Frame, Scaler, YuvMatrix};
+pub use convert::{bgr24_to_yuyv, fit, i420_to_yuyv, to_bgr24, Compositor, Fit, Frame, Scaler, YuvMatrix};
 
 use std::path::Path;
 
@@ -99,6 +99,9 @@ impl Unsupported {
     fn send_bgr24(&mut self, _: &[u8]) -> Result<()> {
         Ok(())
     }
+    fn send_direct(&mut self, _: &Frame<'_>) -> Result<bool> {
+        Ok(false)
+    }
     fn is_connected(&self) -> bool {
         false
     }
@@ -148,6 +151,12 @@ impl VirtualCamera {
 
     /// Envia um quadro de qualquer tamanho/formato (redimensionado para a saída fixa).
     pub fn send(&mut self, frame: &Frame<'_>) -> Result<()> {
+        // mesmo tamanho e sem espelho: o backend pode converter direto para o formato dele
+        // (Linux: I420 → YUYV numa passada), sem a tela BGR24 intermediária
+        let same = frame.width() as usize == self.width && frame.height() as usize == self.height;
+        if same && !self.mirror && self.backend.send_direct(frame)? {
+            return Ok(());
+        }
         self.compositor.render(frame, &mut self.canvas, self.width, self.height, self.mirror)?;
         self.push_canvas()
     }

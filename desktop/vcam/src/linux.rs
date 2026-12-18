@@ -10,7 +10,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use crate::{bgr24_to_yuyv, Error, Result};
+use crate::{bgr24_to_yuyv, i420_to_yuyv, Error, Frame, Result};
 
 /// Instrução mostrada quando não há dispositivo v4l2loopback.
 pub const SETUP_HINT: &str =
@@ -198,6 +198,19 @@ impl LoopbackBackend {
         bgr24_to_yuyv(frame, self.width, self.height, &mut self.yuyv);
         self.file.write_all(&self.yuyv)?;
         Ok(())
+    }
+
+    /// Quadro já do tamanho da saída: I420 BT.601 vai direto para YUYV. `Ok(false)` = não se
+    /// aplica (use o caminho geral).
+    pub(crate) fn send_direct(&mut self, frame: &Frame<'_>) -> Result<bool> {
+        if frame.width() as usize != self.width || frame.height() as usize != self.height {
+            return Ok(false);
+        }
+        if !i420_to_yuyv(frame, &mut self.yuyv)? {
+            return Ok(false);
+        }
+        self.file.write_all(&self.yuyv)?;
+        Ok(true)
     }
 
     pub(crate) fn is_connected(&self) -> bool {

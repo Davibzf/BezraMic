@@ -10,6 +10,32 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+## [1.3.3] - 2026-12-18
+
+### Corrigido
+- **Câmera caía logo ao começar** com o app do celular aberto na tela: a prévia recriava a sessão da câmera e o aviso atrasado da sessão antiga derrubava o vídeo ("Session has been closed").
+- **PC não travava mais tentando reconectar sem parar**: falhas seguidas esperam 2, 4, 8… até 60 s entre tentativas, e a mensagem de erro fica visível até a próxima.
+- **Interface do PC não congela mais** com clique duplo em "Conectar" ou com o cabo USB/adb travado: conexões antigas são encerradas fora da trava principal e comandos lentos rodam em segundo plano.
+- **PIN trocado no celular**: o PC agora pede o PIN novo na hora, em vez de repetir o antigo até bloquear.
+- **"Novo PIN" no celular desconecta de verdade** o PC que estava conectado (antes a tela dizia isso, mas a conexão continuava).
+- **Bloqueio por PIN errado agora é por aparelho**: outro dispositivo da rede errando o PIN não impede mais o seu PC de conectar.
+- **Áudio no Wi-Fi ruim**: o buffer não joga mais fora ~0,6 s de som bom depois de uma travada, e os descartes têm transição suave (sem estalo).
+- **Download da atualização no PC** não desiste mais em conexões lentas; "Tentar de novo" mostra "Procurando atualização…" e avisa se não houver internet.
+- O microfone do celular não fica mais num laço rápido de reabertura quando o Android o toma (ligação, outro app).
+- A câmera volta sozinha assim que outro app a solta, mesmo depois de vários minutos.
+- Ajustes do PC: um settings.json corrompido é guardado à parte em vez de apagar os pareamentos; o log tem tamanho máximo.
+
+### Melhorado
+- **Bateria do celular**: esperando o PC, o app não segura mais o Wi-Fi em alto desempenho nem o processador acordado; isso só acontece durante a transmissão.
+- **Atualização do celular nunca acontece no meio de uma transmissão** (ela fecharia o app e derrubaria o PC).
+- Câmera virtual (Bezra Cam) e redução de ruído mais leves; menos redesenho da tela no celular.
+- Acessibilidade: botões com nome para leitores de tela, foco correto nas janelas do PC, alvos de toque maiores e confirmação antes de "Novo PIN" e "Esquecer".
+- Segurança: pelo cabo USB, o vídeo só é aceito pelo túnel confirmado do adb; o adb incluído no instalador é uma versão fixa conferida por SHA-256.
+- O GitHub só publica uma versão se todos os testes passarem e as versões do PC e do celular baterem.
+
+### Removido
+- O instalador `.msi` do Windows (o `.exe` é o oficial: atualiza sozinho e instala o VB-CABLE e a Bezra Cam).
+
 ## [1.3.2] - 2026-12-08
 
 ### Corrigido

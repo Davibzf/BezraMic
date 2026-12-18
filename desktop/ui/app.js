@@ -21,6 +21,9 @@ let lastNotice = "";
 let M = null; // último medidor
 let tab = "wifi";
 let usbTimer = null;
+let usbBusy = false; // refresh_usb em andamento (o adb pode levar segundos)
+let connecting = false; // um pedido de conexão por vez (cliques repetidos criavam sessões em paralelo)
+let badPinAsked = false; // PIN novo já pedido para esta falha
 
 /* ------------------------------------------------------------------ util */
 function el(tag, attrs = {}, ...kids) {
@@ -63,34 +66,95 @@ function sameChildren(list, keys) {
 }
 
 /* ------------------------------------------------------------------ ações */
-async function connectWifi(address, pin, deviceId, label) {
+/* Desativa os botões "Conectar" enquanto um pedido está em andamento. */
+function applyConnectBusy() {
+  $$("#discovered .btn, #usb-list .btn, #manual-go").forEach((b) => {
+    if (connecting && !b.disabled) { b.disabled = true; b.dataset.busy = "1"; }
+    else if (!connecting && b.dataset.busy) { b.disabled = false; delete b.dataset.busy; }
+  });
+}
+async function guardedConnect(cmd, args, onPin) {
+  if (connecting) return;
+  connecting = true;
+  applyConnectBusy();
   try {
-    await api.invoke("connect_wifi", { address, pin: pin || null, deviceId: deviceId || null });
+    await api.invoke(cmd, args);
   } catch (e) {
-    if (errText(e) === "PIN_REQUIRED") askPin(label || address, (p) => connectWifi(address, p, deviceId, label));
+    if (errText(e) === "PIN_REQUIRED") onPin();
     else toast(errText(e), "err");
+  } finally {
+    connecting = false;
+    applyConnectBusy();
   }
 }
-async function connectUsb(serial, pin, label) {
-  try {
-    await api.invoke("connect_usb", { serial, pin: pin || null });
-  } catch (e) {
-    if (errText(e) === "PIN_REQUIRED") askPin(label || serial, (p) => connectUsb(serial, p, label));
-    else toast(errText(e), "err");
-  }
+function connectWifi(address, pin, deviceId, label) {
+  return guardedConnect("connect_wifi", { address, pin: pin || null, deviceId: deviceId || null },
+    () => askPin(label || address, (p) => connectWifi(address, p, deviceId, label)));
+}
+function connectUsb(serial, pin, label) {
+  return guardedConnect("connect_usb", { serial, pin: pin || null },
+    () => askPin(label || serial, (p) => connectUsb(serial, p, label)));
+}
+function refreshUsb() {
+  if (usbBusy) return;
+  usbBusy = true;
+  Promise.resolve(api.invoke("refresh_usb")).catch(() => {}).finally(() => (usbBusy = false));
+}
+/* PIN recusado por um celular já pareado (o PIN dele mudou): pede o novo uma vez por falha.
+   O PIN digitado substitui o salvo quando a conexão dá certo. */
+function checkBadPin(c) {
+  if (c.status !== "error") { badPinAsked = false; return; }
+  if (c.code !== "bad_pin" || badPinAsked || !c.retryAddress) return;
+  badPinAsked = true;
+  const label = c.deviceName || c.retryAddress;
+  const desc = `O PIN de “${label}” não confere (ele pode ter mudado). Digite o PIN que aparece agora no celular.`;
+  if (c.transport === "usb") askPin(label, (p) => connectUsb(c.retryAddress, p, label), desc);
+  else askPin(label, (p) => connectWifi(c.retryAddress, p, c.deviceId, label), desc);
 }
 
 /* ------------------------------------------------------------------ PIN */
 let pinCb = null;
-function askPin(label, cb) {
+function askPin(label, cb, desc) {
   pinCb = cb;
-  $("#pin-desc").textContent = `PIN que aparece no Bezra Mic de “${label}”. Só é pedido na primeira vez.`;
+  $("#pin-desc").textContent = desc || `PIN que aparece no Bezra Mic de “${label}”. Só é pedido na primeira vez.`;
   const boxes = $$("#pin-boxes input");
   boxes.forEach((b) => (b.value = ""));
-  $("#pin-modal").classList.remove("hidden");
-  setTimeout(() => boxes[0].focus(), 30);
+  openModal($("#pin-modal"), boxes[0]);
 }
-function closePin() { $("#pin-modal").classList.add("hidden"); pinCb = null; }
+function closePin() { closeModal($("#pin-modal")); pinCb = null; }
+
+/* ------------------------------------------------------------------ janelas (modais)
+   Foco entra ao abrir, fica preso dentro (Tab) e volta para onde estava ao fechar. */
+function openModal(m, first) {
+  if (m.classList.contains("hidden")) m._ret = document.activeElement;
+  m.classList.remove("hidden");
+  setTimeout(() => {
+    const f = first || focusables(m)[0];
+    if (f) f.focus();
+  }, 30);
+}
+function closeModal(m) {
+  if (m.classList.contains("hidden")) return;
+  m.classList.add("hidden");
+  const r = m._ret;
+  m._ret = null;
+  if (r && document.contains(r) && typeof r.focus === "function") r.focus();
+}
+function closeAnyModal(m) { if (m.id === "pin-modal") closePin(); else closeModal(m); }
+function focusables(m) {
+  return $$("button, input, select, textarea, a[href], [tabindex]:not([tabindex='-1'])", m).filter((n) => !n.disabled && n.offsetParent !== null);
+}
+function trapFocus(e) {
+  if (e.key !== "Tab") return;
+  const m = $$(".modal").find((x) => !x.classList.contains("hidden"));
+  if (!m) return;
+  const f = focusables(m);
+  if (!f.length) return;
+  const first = f[0], last = f[f.length - 1];
+  if (!m.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+  else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+}
 function submitPin() {
   const pin = $$("#pin-boxes input").map((b) => b.value).join("");
   if (pin.length !== 6) {
@@ -201,8 +265,24 @@ function renderSaved() {
       el("li", { "data-key": keys[i] },
         el("span", { class: "name", text: d.name }),
         el("span", { class: "meta mono", text: [d.lastAddress, d.usb ? "USB" : null].filter(Boolean).join(" · ") }),
-        el("button", { class: "icon-btn forget", title: "Esquecer este celular", onclick: () => api.invoke("forget_device", { id: d.id }) }, icon("i-x"))))
+        el("button", { class: "icon-btn forget", title: "Esquecer este celular", "aria-label": `Esquecer ${d.name}`, onclick: (e) => forgetClick(e.currentTarget, d) }, icon("i-x"))))
   );
+}
+
+/* "Esquecer": o primeiro clique pede confirmação no próprio botão; o segundo (em até 4 s) apaga. */
+function forgetClick(b, d) {
+  if (!b.classList.contains("armed")) {
+    b.classList.add("armed");
+    b.replaceChildren("Esquecer?");
+    b.title = `Clique de novo para esquecer “${d.name}” (o PIN será pedido de novo)`;
+    b._timer = setTimeout(() => { b.classList.remove("armed"); b.replaceChildren(icon("i-x")); b.title = "Esquecer este celular"; }, 4000);
+    return;
+  }
+  clearTimeout(b._timer);
+  b.disabled = true;
+  Promise.resolve(api.invoke("forget_device", { id: d.id }))
+    .then(() => toast(`“${d.name}” esquecido.`))
+    .catch((e) => { b.disabled = false; toast(errText(e), "err"); });
 }
 
 /* ------------------------------------------------------------------ render: hero */
@@ -229,6 +309,8 @@ function renderHero() {
       st.textContent = "Conectando";
       title.textContent = "Conectando…";
       parts.push(el("span", { class: "mono", text: c.address || "" }));
+      // tentativa automática depois de uma falha: continua mostrando o motivo
+      if (c.message) parts.push("Última tentativa: " + c.message);
       break;
     case "reconnecting":
       st.textContent = `Reconectando · ${c.attempt}`;
@@ -364,9 +446,9 @@ function renderControls() {
     paintRange(g);
   }
   $("#gain-val").textContent = `${S.gainDb > 0 ? "+" : ""}${(+S.gainDb).toFixed(1).replace(".0", "")} dB`;
-  $$("#latency button").forEach((b) => b.classList.toggle("active", b.dataset.v === S.latency));
+  setSeg("#latency", S.latency);
   const noise = S.noise || "normal";
-  $$("#noise button").forEach((b) => b.classList.toggle("active", b.dataset.v === noise));
+  setSeg("#noise", noise);
   $("#noise-hint").textContent = NOISE_HINT[noise] || "";
   $("#noise-val").textContent = noise === "off" ? "" : "RNNoise";
 
@@ -385,6 +467,9 @@ function renderControls() {
 
   $$("[data-pref]").forEach((i) => (i.checked = !!S[i.dataset.pref]));
   $("#shortcut").textContent = prettyShortcut(S.shortcut);
+  const sw = $("#shortcut-warn");
+  sw.classList.toggle("hidden", S.shortcutOk !== false);
+  sw.textContent = S.shortcutOk === false ? `O atalho ${prettyShortcut(S.shortcut)} está em uso por outro programa.` : "";
   $("#about-text").textContent = `Bezra Mic v${S.version} · ${S.pcName} · ${S.platform}`;
 
   document.documentElement.dataset.theme = S.theme === "light" ? "light" : "dark";
@@ -412,6 +497,7 @@ function renderUpdate() {
   $("#update-fill").style.width = Math.round((u.progress || 0) * 100) + "%";
   const v = "Bezra Mic " + u.version;
   const t = {
+    checking: ["Procurando atualização…", "", ""],
     available: [v + " disponível", u.inApp ? "Preparando o download…" : "Baixe a versão nova no site.", u.inApp ? "" : "Baixar"],
     downloading: ["Baixando " + v, Math.round((u.progress || 0) * 100) + "% · você pode continuar usando o app", ""],
     ready: [v + " pronto para instalar", "Leva poucos segundos. O app fecha, atualiza e abre de novo sozinho.", "Atualizar agora"],
@@ -419,13 +505,16 @@ function renderUpdate() {
     error: ["Falha na atualização", u.message || "", "Tentar de novo"],
   }[u.state] || [v, "", "Atualizar"];
   $("#update-title").textContent = t[0];
-  $("#update-sub").textContent = t[1];
+  const sub = $("#update-sub");
+  sub.textContent = t[1];
+  sub.title = t[1];
   btn.textContent = t[2];
   btn.classList.toggle("hidden", !t[2]);
 }
 
 function render() {
   if (!S) return;
+  checkBadPin(S.conn);
   renderUpdate();
   renderDiscovered();
   renderUsb();
@@ -434,6 +523,7 @@ function render() {
   renderOutput();
   renderControls();
   renderCamera();
+  if (connecting) applyConnectBusy();
 }
 
 /* ------------------------------------------------------------------ câmera */
@@ -808,7 +898,7 @@ function setupCamera() {
     }
   });
   // grupos de opções: setas movem a escolha (como botões de rádio)
-  $$(".camera-card [role=radiogroup]").forEach((g) => g.addEventListener("keydown", (e) => {
+  $$("[role=radiogroup]").forEach((g) => g.addEventListener("keydown", (e) => {
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
     const bs = $$("button:not([disabled])", g);
     const i = bs.indexOf(document.activeElement);
@@ -925,16 +1015,32 @@ function setupUi() {
   $$("#tabs button").forEach((b) =>
     b.addEventListener("click", () => {
       tab = b.dataset.tab;
-      $$("#tabs button").forEach((x) => x.classList.toggle("active", x === b));
+      $$("#tabs button").forEach((x) => {
+        const on = x === b;
+        x.classList.toggle("active", on);
+        x.setAttribute("aria-selected", String(on));
+        x.tabIndex = on ? 0 : -1;
+      });
       $$(".tab-panel").forEach((p) => p.classList.toggle("hidden", p.dataset.panel !== tab));
       clearInterval(usbTimer);
       if (tab === "usb") {
-        api.invoke("refresh_usb");
-        usbTimer = setInterval(() => api.invoke("refresh_usb"), 2000);
+        refreshUsb();
+        // a próxima consulta só sai quando a anterior terminar (refreshUsb ignora enquanto ocupado)
+        usbTimer = setInterval(refreshUsb, 2000);
       }
     })
   );
-  $("#usb-refresh").addEventListener("click", () => api.invoke("refresh_usb"));
+  // abas: setas trocam de aba
+  $("#tabs").addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const bs = $$("#tabs button");
+    const i = bs.indexOf(document.activeElement);
+    if (i < 0) return;
+    e.preventDefault();
+    const n = bs[(i + (e.key === "ArrowLeft" ? bs.length - 1 : 1)) % bs.length];
+    n.focus(); n.click();
+  });
+  $("#usb-refresh").addEventListener("click", refreshUsb);
   // registrado uma vez só (antes ficava em renderControls e acumulava um ouvinte por render)
   // e com trava: o botão fica desativado por 3 s após o clique (o lado Rust também recusa repetições)
   $("#update-action").addEventListener("click", (ev) => {
@@ -962,9 +1068,11 @@ function setupUi() {
   g.addEventListener("input", () => {
     paintRange(g);
     $("#gain-val").textContent = `${g.value > 0 ? "+" : ""}${(+g.value).toFixed(1).replace(".0", "")} dB`;
-    api.invoke("set_gain", { db: +g.value });
+    api.invoke("set_gain", { db: +g.value, persist: false });
   });
-  g.addEventListener("dblclick", () => { g.value = 0; g.dispatchEvent(new Event("input")); });
+  // grava no disco só ao soltar (a cada passo do arrasto travava o app gravando o arquivo)
+  g.addEventListener("change", () => api.invoke("set_gain", { db: +g.value, persist: true }));
+  g.addEventListener("dblclick", () => { g.value = 0; g.dispatchEvent(new Event("input")); g.dispatchEvent(new Event("change")); });
   $$("#latency button").forEach((b) => b.addEventListener("click", () => api.invoke("set_latency", { profile: b.dataset.v })));
   $$("#noise button").forEach((b) => b.addEventListener("click", () => api.invoke("set_noise", { mode: b.dataset.v })));
   $("#mon-toggle").addEventListener("change", (e) => api.invoke("set_monitor", { enabled: e.target.checked, name: $("#mon-select").value || null }));
@@ -972,15 +1080,19 @@ function setupUi() {
 
   $$("[data-pref]").forEach((i) => i.addEventListener("change", () => api.invoke("set_pref", { key: i.dataset.pref, value: i.checked })));
   $("#btn-theme").addEventListener("click", () => api.invoke("set_pref", { key: "theme", value: S && S.theme === "light" ? "dark" : "light" }));
-  $("#btn-settings").addEventListener("click", () => $("#settings-modal").classList.remove("hidden"));
-  $("#settings-close").addEventListener("click", () => $("#settings-modal").classList.add("hidden"));
-  $$(".modal").forEach((m) => m.addEventListener("mousedown", (e) => { if (e.target === m) m.classList.add("hidden"); }));
+  $("#btn-settings").addEventListener("click", () => openModal($("#settings-modal")));
+  $("#settings-close").addEventListener("click", () => closeModal($("#settings-modal")));
+  $$(".modal").forEach((m) => m.addEventListener("mousedown", (e) => { if (e.target === m) closeAnyModal(m); }));
   $("#btn-site").addEventListener("click", () => api.invoke("open_link", { which: "bezratech" }));
   $("#btn-logs").addEventListener("click", () => api.invoke("open_logs").catch((e) => toast(errText(e), "err")));
   $("#btn-quit").addEventListener("click", () => api.invoke("quit_app"));
   $("#btn-min").addEventListener("click", () => api.minimize());
   $("#btn-close").addEventListener("click", () => api.invoke("hide_window"));
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") $$(".modal").forEach((m) => m.classList.add("hidden")); });
+  // Esc fecha as janelas (a do PIN também esquece a ação pendente)
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") $$(".modal").forEach((m) => closeAnyModal(m));
+    else trapFocus(e);
+  });
   document.addEventListener("contextmenu", (e) => { if (!e.target.closest("input")) e.preventDefault(); });
   setupPinBoxes();
   setupCamera();
@@ -1010,7 +1122,8 @@ boot();
 
 /* ------------------------------------------------------------------ modo demonstração
    Abrir ui/index.html direto no navegador (sem Tauri) mostra a interface com dados
-   fictícios — útil para revisar o visual. ?demo=idle | nocable | light
+   fictícios — útil para revisar o visual. ?demo=idle | nocable | light | badpin,
+   ?update=available | downloading | ready | checking | error, ?shortcut=busy
    Câmera: ?video=on | starting | old | perm | busy | usb | err | reconnecting (padrão: só áudio),
    ?platform=windows | linux | macos, ?vcam=on, ?feed=1 (prévia espera quadros H.264 injetados). */
 function createDemoBackend() {
@@ -1048,12 +1161,14 @@ function createDemoBackend() {
   };
   const handlers = {};
   const st = {
-    conn: q === "idle" || q === "nocable"
+    conn: q === "badpin"
+      ? { status: "error", message: "PIN incorreto. Confira o PIN que aparece na tela do celular.", code: "bad_pin", retryAddress: "192.168.0.14:48650", transport: "wifi", deviceId: "a1", deviceName: "Galaxy S24 do Davi", redundancy: false, attempt: 0 }
+      : q === "idle" || q === "nocable"
       ? { status: "idle", redundancy: false, attempt: 0 }
       : { status: "connected", deviceName: "Galaxy S24 do Davi", deviceId: "a1", transport: "wifi", address: "192.168.0.14", sampleRate: 48000, frameMs: 10, redundancy: true, attempt: 0 },
     phoneMuted: false, phoneBattery: 82, muted: false, gainDb: 3, latency: "balanced", noise: "normal",
     autoReconnect: true, connectOnStart: true, startMinimized: false, closeToTray: true,
-    theme: q === "light" ? "light" : "dark", shortcut: "CommandOrControl+Shift+M",
+    theme: q === "light" ? "light" : "dark", shortcut: "CommandOrControl+Shift+M", shortcutOk: params.get("shortcut") !== "busy",
     outputs: q === "nocable" ? ["Alto-falantes (Realtek(R) Audio)", "Fones (WH-1000XM5)"] : ["CABLE Input (VB-Audio Virtual Cable)", "Alto-falantes (Realtek(R) Audio)", "Fones (WH-1000XM5)"],
     outputDevice: q === "nocable" ? null : "CABLE Input (VB-Audio Virtual Cable)",
     output: q === "nocable" ? null : { name: "CABLE Input (VB-Audio Virtual Cable)", sampleRate: 48000, channels: 2, bufferFrames: 240 },
@@ -1132,7 +1247,19 @@ function createDemoBackend() {
           st.outputs = [...(st.outputs || []), st.virtualCable];
           return "Microfone virtual instalado! Nos seus apps, escolha “CABLE Output” como microfone.";
         case "open_logs": break;
+        case "forget_device": st.saved = st.saved.filter((d) => d.id !== a.id); break;
+        case "install_update":
+          if (st.update && st.update.state === "error") {
+            st.update.state = "checking";
+            setTimeout(() => { st.update.state = "error"; st.update.message = "Não consegui procurar a atualização. Verifique a conexão com a internet e tente de novo mais tarde."; emit("bzmic://state", JSON.parse(JSON.stringify(st))); }, 800);
+          }
+          break;
+        case "connect_usb":
+          await new Promise((r) => setTimeout(r, 300));
+          st.conn = { status: "connected", deviceName: "SM S921B", deviceId: "a1", transport: "usb", address: "USB · " + a.serial, sampleRate: 48000, redundancy: false, attempt: 0 };
+          break;
         case "connect_wifi":
+          await new Promise((r) => setTimeout(r, 300));
           if (!a.pin && !st.saved.find((d) => d.id === a.deviceId)) throw "PIN_REQUIRED";
           st.conn = { status: "connected", deviceName: "Moto G84", deviceId: "b2", transport: "wifi", address: a.address, sampleRate: 48000, redundancy: true, attempt: 0 };
           break;

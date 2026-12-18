@@ -112,6 +112,18 @@ object MicState {
         _ui.update { it.copy(pin = p.getString("pin", "000000")!!) }
     }
 
+    /** Serviço ligado: aplica o ganho na captura em andamento (thread principal). */
+    @Volatile var gainPreview: ((Float) -> Unit)? = null
+
+    /**
+     * Ganho enquanto o controle é arrastado: só em memória e direto na captura, sem gravar
+     * preferências nem chamar o serviço a cada movimento. Ao soltar, [saveSettings] grava.
+     */
+    fun previewGain(db: Float) {
+        _settings.update { it?.copy(gainDb = db) }
+        gainPreview?.invoke(db)
+    }
+
     fun saveSettings(ctx: Context, s: MicSettings) {
         _settings.value = s
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()

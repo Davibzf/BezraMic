@@ -22,24 +22,31 @@ fn get_state(e: Eng) -> Snapshot {
     e.snapshot()
 }
 
-#[tauri::command(async)]
-fn connect_wifi(e: Eng, address: String, pin: Option<String>, device_id: Option<String>) -> Result<(), String> {
-    e.connect_wifi(&address, pin, device_id)
+/// Roda `f` numa thread própria para tarefas que bloqueiam (adb, parar sessão, instaladores).
+/// `#[tauri::command(async)]` em função comum roda numa thread do tokio, que fica presa.
+async fn blocking<T: Send + 'static>(e: &Eng<'_>, f: impl FnOnce(&Engine) -> T + Send + 'static) -> Result<T, String> {
+    let e = e.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || f(&e)).await.map_err(|err| format!("falha interna: {err}"))
 }
 
-#[tauri::command(async)]
-fn connect_usb(e: Eng, serial: String, pin: Option<String>) -> Result<(), String> {
-    e.connect_usb(&serial, pin)
+#[tauri::command]
+async fn connect_wifi(e: Eng<'_>, address: String, pin: Option<String>, device_id: Option<String>) -> Result<(), String> {
+    blocking(&e, move |e| e.connect_wifi(&address, pin, device_id)).await?
 }
 
-#[tauri::command(async)]
-fn disconnect(e: Eng) {
-    e.disconnect()
+#[tauri::command]
+async fn connect_usb(e: Eng<'_>, serial: String, pin: Option<String>) -> Result<(), String> {
+    blocking(&e, move |e| e.connect_usb(&serial, pin)).await?
 }
 
-#[tauri::command(async)]
-fn refresh_usb(e: Eng) -> UsbView {
-    e.refresh_usb()
+#[tauri::command]
+async fn disconnect(e: Eng<'_>) -> Result<(), String> {
+    blocking(&e, |e| e.disconnect()).await
+}
+
+#[tauri::command]
+async fn refresh_usb(e: Eng<'_>) -> Result<UsbView, String> {
+    blocking(&e, |e| e.refresh_usb()).await
 }
 
 #[tauri::command]
@@ -52,9 +59,10 @@ fn set_monitor(e: Eng, enabled: bool, name: Option<String>) {
     e.set_monitor(enabled, name)
 }
 
+/// `persist`: grava no disco (a interface manda `false` durante o arrasto e `true` ao soltar).
 #[tauri::command]
-fn set_gain(e: Eng, db: f32) {
-    e.set_gain(db)
+fn set_gain(e: Eng, db: f32, persist: Option<bool>) {
+    e.set_gain(db, persist.unwrap_or(true))
 }
 
 #[tauri::command]
@@ -69,7 +77,7 @@ fn set_latency(e: Eng, profile: String) {
 
 #[tauri::command]
 async fn install_update(e: Eng<'_>) -> Result<(), String> {
-    e.install_update()
+    blocking(&e, |e| e.install_update()).await?
 }
 
 #[tauri::command]
@@ -87,14 +95,14 @@ fn forget_device(e: Eng, id: String) {
     e.forget_device(&id)
 }
 
-#[tauri::command(async)]
-fn create_virtual_mic(e: Eng) -> Result<(), String> {
-    e.create_linux_virtual_mic()
+#[tauri::command]
+async fn create_virtual_mic(e: Eng<'_>) -> Result<(), String> {
+    blocking(&e, |e| e.create_linux_virtual_mic()).await?
 }
 
-#[tauri::command(async)]
-fn install_virtual_mic(e: Eng) -> Result<String, String> {
-    e.install_windows_virtual_mic().map(String::from)
+#[tauri::command]
+async fn install_virtual_mic(e: Eng<'_>) -> Result<String, String> {
+    blocking(&e, |e| e.install_windows_virtual_mic().map(String::from)).await?
 }
 
 // ------------------------------------------------------------ câmera
@@ -139,14 +147,14 @@ fn refresh_cameras(e: Eng) -> Result<(), String> {
     e.refresh_cameras()
 }
 
-#[tauri::command(async)]
-fn set_vcam(e: Eng, enabled: bool, height: Option<u16>) -> Result<(), String> {
-    e.set_vcam(enabled, height)
+#[tauri::command]
+async fn set_vcam(e: Eng<'_>, enabled: bool, height: Option<u16>) -> Result<(), String> {
+    blocking(&e, move |e| e.set_vcam(enabled, height)).await?
 }
 
-#[tauri::command(async)]
-fn install_vcam(e: Eng) -> Result<String, String> {
-    e.install_vcam()
+#[tauri::command]
+async fn install_vcam(e: Eng<'_>) -> Result<String, String> {
+    blocking(&e, |e| e.install_vcam()).await?
 }
 
 /// Prévia ao vivo: as mensagens binárias chegam pelo `channel` (formato em `preview.rs`).
@@ -176,17 +184,62 @@ fn log_dir() -> Option<std::path::PathBuf> {
     Some(base.join("br.com.bezratech.mic").join("logs"))
 }
 
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Arquivo de log com tamanho limitado: passou de `max` bytes, vira `<nome>.1` (o `.1`
+/// anterior é descartado) e recomeça vazio. Conferido a cada gravação, não só ao abrir o app.
+struct RotatingLog {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    len: u64,
+    max: u64,
+}
+
+impl RotatingLog {
+    fn open(path: std::path::PathBuf, max: u64) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self { path, file: Some(file), len, max })
+    }
+
+    fn rotate(&mut self) {
+        // fecha antes de renomear (no Windows não dá para renomear um arquivo aberto)
+        self.file = None;
+        let mut old = self.path.clone().into_os_string();
+        old.push(".1");
+        let _ = std::fs::remove_file(&old);
+        let renamed = std::fs::rename(&self.path, &old).is_ok();
+        // sem conseguir renomear (arquivo preso por outro programa): recomeça o mesmo arquivo
+        let file = std::fs::OpenOptions::new().create(true).write(true).append(renamed).truncate(!renamed).open(&self.path);
+        self.file = file.ok();
+        self.len = 0;
+    }
+}
+
+impl std::io::Write for RotatingLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.len >= self.max || self.file.is_none() {
+            self.rotate();
+        }
+        let Some(f) = self.file.as_mut() else { return Ok(buf.len()) }; // sem arquivo: descarta
+        let n = f.write(buf)?;
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), |f| f.flush())
+    }
+}
+
 /// Log em arquivo (o app não tem console no Windows): ajuda a diagnosticar quedas.
 fn init_logging() {
     let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,bezra_mic_core=info"));
     b.format_timestamp_millis();
     if let Some(dir) = log_dir() {
         if std::fs::create_dir_all(&dir).is_ok() {
-            let path = dir.join("bezra-mic.log");
-            // mantém o arquivo pequeno: recomeça quando passa de 2 MB
-            let big = std::fs::metadata(&path).map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false);
-            let file = std::fs::OpenOptions::new().create(true).append(!big).write(true).truncate(big).open(&path);
-            if let Ok(f) = file {
+            // mantém o arquivo pequeno: passou de 2 MB, guarda o anterior em .1 e recomeça
+            if let Ok(f) = RotatingLog::open(dir.join("bezra-mic.log"), LOG_MAX_BYTES) {
                 b.target(env_logger::Target::Pipe(Box::new(f)));
             }
         }
@@ -300,6 +353,8 @@ pub fn run() {
             let shortcut = engine.settings().mute_shortcut;
             if let Err(e) = app.global_shortcut().register(shortcut.as_str()) {
                 log::warn!("atalho {shortcut} indisponível: {e}");
+                // a tela de ajustes avisa que outro programa já usa o atalho
+                engine.set_shortcut_ok(false);
             }
 
             let settings = engine.settings();
@@ -362,4 +417,28 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o Bezra Mic");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn log_rotates_when_big() {
+        let dir = std::env::temp_dir().join(format!("bzmic-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        let mut log = RotatingLog::open(path.clone(), 100).unwrap();
+        for _ in 0..30 {
+            log.write_all(b"0123456789").unwrap();
+        }
+        log.flush().unwrap();
+        let cur = std::fs::metadata(&path).unwrap().len();
+        let old = std::fs::metadata(dir.join("app.log.1")).unwrap().len();
+        assert!(cur <= 100, "atual: {cur}");
+        assert!((100..=110).contains(&old), "anterior: {old}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

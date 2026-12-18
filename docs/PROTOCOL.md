@@ -79,12 +79,26 @@ Corpo de áudio: `u32 seq`, `u8 flags`, `[960] quadro` (se não `SILENT`), `[960
 ## Descoberta
 
 * Consulta (PC → broadcast:48651): `"BZD?" ‖ u16 versão`
-* Resposta (cel → origem): `"BZD!" ‖ u16 versão ‖ u16 porta_tcp ‖ u8 flags (bit0 = ocupado) ‖ [8] device_id ‖ str8 nome`
+* Resposta (cel → origem): `"BZD!" ‖ u16 versão ‖ u16 porta_tcp ‖ u8 flags ‖ [8] device_id ‖ str8 nome`
+  * `flags` bit0 = ocupado (já transmitindo para outro PC); bit1 = `CAP_VIDEO` (desde 1.3.0); demais bits
+    reservados (enviados como 0, ignorados).
+  * A resposta **precisa sair da porta de origem 48651** (o mesmo socket que recebeu a consulta). O PC
+    descarta respostas vindas de qualquer outra porta, e também `porta_tcp = 0`.
 
 ## Receptor (PC)
 
 1. **Jitter buffer** de 64 quadros indexado por `seq`: reordena, descarta duplicatas (redundância) e atrasados.
-2. **Alvo adaptativo:** perfil (15/30/70 ms) + 3× jitter medido (RFC 3550) + folga após underrun + tamanho do bloco pedido pela placa.
+2. **Alvo adaptativo:** `alvo = perfil (15/30/70 ms) + max(3 × jitter, 1,2 × pico_de_jitter) + folga_underrun`, onde
+   `jitter` é a estimativa da RFC 3550 (§A.8, ganho 1/16), `pico_de_jitter` é o maior desvio recente
+   (limitado a 250 ms, decai ~5 %/s) e `folga_underrun` soma 10 ms a cada underrun (até 120 ms, devolve
+   1 ms por segundo). O alvo nunca fica abaixo de `1,5 × bloco_da_placa + 5 ms` (maior bloco pedido
+   recentemente), é limitado a 10–400 ms e, por fim, a **75 % da capacidade** do buffer (64 quadros; com
+   quadros de 10 ms, 480 ms).
+   * Descarte rápido: se a fila passa de `min(2 × alvo + 60 ms, 60 quadros)`, o excesso acima do alvo é
+     descartado de uma vez (o próximo quadro entra com o crossfade da PLC, sem estalo).
+   * Salto de `seq` entre 64 e 255 quadros à frente: a janela desliza (descarta só o que ficou para trás,
+     mantém o resto e a compensação de deriva). Salto ≥ 256 quadros: ressincroniza do zero (mantendo
+     ganho e mudo).
 3. **PLC:** quadro perdido = continuação espelhada do último quadro com fade; crossfade na volta.
 4. **Deriva de relógio:** reamostrador Catmull-Rom com controlador PI sobre a ocupação do buffer
    (±0,5 % no máximo) — a latência fica estável por horas sem cortes nem acúmulo.
@@ -126,6 +140,7 @@ mensagem desconhecidos (os dois lados já faziam isso), e o celular novo só fal
 ### Canal de vídeo (TCP 48652)
 
 1. O PC conecta (Wi-Fi: IP do celular; USB: `127.0.0.1` via `adb forward tcp:48652 tcp:48652`) e envia
+   (veja a regra do túnel USB abaixo)
    `"BZV1" ‖ u32 sessão ‖ [32] mac_v`, com
    `mac_v = HMAC-SHA256(PIN, "BZMC-V" ‖ nonce_cel ‖ nonce_pc ‖ u32 sessão)` (nonces do handshake).
 2. O celular confere (tempo constante) contra a sessão ativa. Se não confere, fecha sem responder.
@@ -154,3 +169,10 @@ mensagem desconhecidos (os dois lados já faziam isso), e o celular novo só fal
 * Baixa latência: o celular nunca acumula fila. Se o envio atrasa (mais de ~2 quadros na fila), descarta
   quadros não-chave até o próximo quadro-chave (que pede na hora) e reduz o bitrate; volta a subir
   quando a rede folga. O PC decodifica e exibe assim que chega, sem buffer.
+
+**Regra do túnel USB.** Pelo cabo, `127.0.0.1:48652` só leva ao celular se o `adb forward tcp:48652
+tcp:48652` deu certo; sem ele, qualquer processo local poderia ocupar a porta e receber o `"BZV1"`.
+Por isso, com o controle em loopback o PC **nunca** usa o endereço de vídeo padrão (IP do controle :
+48652): o vídeo só liga se quem inicia a sessão confirmou o túnel e passou o endereço explicitamente
+(`MediaOptions::usb_tunnel_video_addr()`). Sem túnel confirmado, o PC manda `MEDIA_SET` só com áudio,
+avisa a interface ("túnel do vídeo pelo cabo não confirmado") e o áudio segue normalmente.

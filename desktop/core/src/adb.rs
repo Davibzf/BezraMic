@@ -5,13 +5,18 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Prazo para comandos do ADB: com o servidor travado ou um aparelho em estado estranho o
 /// `adb` pode ficar parado indefinidamente, e quem chama (a interface) não pode travar junto.
 const ADB_TIMEOUT: Duration = Duration::from_secs(15);
+/// Teto da saída guardada de um comando (a do adb é pequena; o resto é descartado).
+const OUTPUT_MAX: usize = 1 << 20;
+/// Depois que o processo termina, quanto esperar pelo resto da saída.
+const OUTPUT_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdbDevice {
@@ -24,6 +29,8 @@ pub struct AdbDevice {
 #[derive(Debug, Clone)]
 pub struct Adb {
     exe: PathBuf,
+    /// O servidor do adb já foi iniciado por [`Adb::ensure_server`] (compartilhado entre clones).
+    server_started: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
@@ -58,7 +65,33 @@ impl Adb {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             candidates.push(Path::new(&local).join("Android").join("Sdk").join("platform-tools").join(ADB_EXE));
         }
-        candidates.into_iter().find(|p| p.is_file()).map(|exe| Adb { exe })
+        candidates.into_iter().find(|p| p.is_file()).map(Adb::with_exe)
+    }
+
+    fn with_exe(exe: PathBuf) -> Adb {
+        Adb { exe, server_started: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// Garante o servidor do adb rodando **antes** dos comandos com saída em pipe: se um
+    /// `adb devices` iniciasse o servidor, o daemon herdaria o pipe e o fim do arquivo nunca
+    /// chegaria (a saída se perdia: "Celular não encontrado no cabo"). Aqui o `start-server`
+    /// roda com saídas nulas — nada para herdar. Feito uma vez (até o `kill-server`).
+    fn ensure_server(&self) {
+        if self.server_started.load(Relaxed) {
+            return;
+        }
+        let mut c = Command::new(&self.exe);
+        c.arg("start-server").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        match run(&mut c, ADB_TIMEOUT) {
+            Ok(o) if o.status.success() => self.server_started.store(true, Relaxed),
+            Ok(o) => log::warn!("adb: start-server terminou com {}", o.status),
+            Err(e) => log::warn!("adb: start-server falhou: {e}"),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -77,6 +110,7 @@ impl Adb {
     }
 
     pub fn devices(&self) -> Result<Vec<AdbDevice>, String> {
+        self.ensure_server();
         let out = run(self.cmd().args(["devices", "-l"]), ADB_TIMEOUT).map_err(|e| format!("Não foi possível executar o ADB: {e}"))?;
         Ok(parse_devices(&String::from_utf8_lossy(&out.stdout)))
     }
@@ -86,6 +120,7 @@ impl Adb {
         if !valid_serial(serial) {
             return Err("Número de série do aparelho inválido".into());
         }
+        self.ensure_server();
         let out = run(
             self.cmd().args(["-s", serial, "forward", &format!("tcp:{local}"), &format!("tcp:{remote}")]),
             ADB_TIMEOUT,
@@ -121,12 +156,14 @@ impl Adb {
 
     pub fn remove_forward(&self, serial: &str, local: u16) {
         if valid_serial(serial) {
+            self.ensure_server();
             let _ = run(self.cmd().args(["-s", serial, "forward", "--remove", &format!("tcp:{local}")]), ADB_TIMEOUT);
         }
     }
 
     pub fn kill_server(&self) {
         let _ = run(self.cmd().arg("kill-server"), ADB_TIMEOUT);
+        self.server_started.store(false, Relaxed);
     }
 }
 
@@ -145,33 +182,58 @@ pub fn valid_serial(s: &str) -> bool {
 /// processo se passar do tempo.
 fn run(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
     let mut child = cmd.spawn()?;
-    let out_t = drain(child.stdout.take());
-    let err_t = drain(child.stderr.take());
+    let out_t = Drain::start(child.stdout.take());
+    let err_t = Drain::start(child.stderr.take());
     let status = wait_deadline(&mut child, timeout)?;
     // se um processo filho do adb (o servidor iniciado agora) herdou o pipe, o fim do arquivo
-    // nunca chega: espera só um pouco pela saída em vez de travar
-    let grace = Duration::from_millis(500);
-    let stdout = out_t.recv_timeout(grace).unwrap_or_default();
-    let stderr = err_t.recv_timeout(grace).unwrap_or_default();
+    // nunca chega: espera só um pouco e fica com o que já chegou em vez de perder tudo
+    let until = Instant::now() + OUTPUT_GRACE;
+    let stdout = out_t.finish(until);
+    let stderr = err_t.finish(until);
     match status {
         Some(status) => Ok(Output { status, stdout, stderr }),
         None => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "o ADB não respondeu a tempo")),
     }
 }
 
-fn drain<R: Read + Send + 'static>(src: Option<R>) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut v = Vec::new();
-        if let Some(mut r) = src {
-            // limite de 1 MiB: saída do adb é pequena; o resto é descartado
-            let _ = r.by_ref().take(1 << 20).read_to_end(&mut v);
-            let _ = tx.send(std::mem::take(&mut v));
-            let _ = std::io::copy(&mut r, &mut std::io::sink());
-        }
-        let _ = tx.send(v);
-    });
-    rx
+/// Leitura incremental de um pipe em thread própria: o que chega vai para um buffer
+/// compartilhado (até [`OUTPUT_MAX`]), então a saída está disponível mesmo sem fim de arquivo.
+struct Drain {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn start<R: Read + Send + 'static>(src: Option<R>) -> Drain {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (tx, done) = mpsc::channel();
+        let b2 = buf.clone();
+        thread::spawn(move || {
+            if let Some(mut r) = src {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match r.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut b = b2.lock().unwrap_or_else(|e| e.into_inner());
+                            let room = OUTPUT_MAX.saturating_sub(b.len());
+                            b.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+        Drain { buf, done }
+    }
+
+    /// Espera o fim do arquivo até `until` e devolve o que chegou (completo ou não).
+    fn finish(self, until: Instant) -> Vec<u8> {
+        let _ = self.done.recv_timeout(until.saturating_duration_since(Instant::now()));
+        std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 fn wait_deadline(child: &mut Child, timeout: Duration) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -243,16 +305,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bzmic-adb-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("log");
+        let _ = std::fs::remove_file(&log);
         let exe = dir.join("adb");
         std::fs::write(&exe, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display())).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let adb = Adb { exe };
+        let adb = Adb::with_exe(exe);
         assert_eq!(adb.forward_media("R5CT1234ABC"), Ok(true));
         adb.remove_media_forwards("R5CT1234ABC");
         assert!(adb.forward_media("-H").is_err());
         let got = std::fs::read_to_string(&log).unwrap();
+        // o `start-server` roda uma vez por processo: depende da ordem dos testes, então fica fora da comparação
+        assert!(got.lines().filter(|l| *l == "start-server").count() <= 1);
         assert_eq!(
-            got.lines().collect::<Vec<_>>(),
+            got.lines().filter(|l| *l != "start-server").collect::<Vec<_>>(),
             [
                 "-s R5CT1234ABC forward tcp:48650 tcp:48650",
                 "-s R5CT1234ABC forward tcp:48652 tcp:48652",
@@ -281,5 +346,20 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(2));
         let ok = run(Command::new("echo").arg("oi").stdout(Stdio::piped()).stderr(Stdio::piped()), Duration::from_secs(5)).unwrap();
         assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "oi");
+    }
+
+    /// Um processo em segundo plano (como o daemon do adb) herda o pipe e o mantém aberto:
+    /// a saída que já chegou não pode se perder nem a chamada travar até o prazo.
+    #[cfg(unix)]
+    #[test]
+    fn output_survives_inherited_pipe() {
+        let t0 = Instant::now();
+        let out = run(
+            Command::new("sh").args(["-c", "echo x; sleep 30 &"]).stdout(Stdio::piped()).stderr(Stdio::piped()),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "x");
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     }
 }

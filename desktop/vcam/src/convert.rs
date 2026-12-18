@@ -113,6 +113,13 @@ pub fn to_bgr24(frame: &Frame<'_>, out: &mut Vec<u8>) -> Result<()> {
     frame.validate()?;
     let (w, h) = (frame.width() as usize, frame.height() as usize);
     out.resize(w * h * 3, 0);
+    bgr24_into(frame, out);
+    Ok(())
+}
+
+/// Como [`to_bgr24`], num buffer já do tamanho certo (`width * height * 3`, quadro validado).
+fn bgr24_into(frame: &Frame<'_>, out: &mut [u8]) {
+    let w = frame.width() as usize;
     match *frame {
         Frame::Bgr24 { data, stride, .. } => {
             for (y, dst) in out.chunks_exact_mut(w * 3).enumerate() {
@@ -176,7 +183,32 @@ pub fn to_bgr24(frame: &Frame<'_>, out: &mut Vec<u8>) -> Result<()> {
             }
         }
     }
-    Ok(())
+}
+
+/// Caminho rápido para o v4l2loopback: I420 BT.601 (faixa limitada) direto para YUYV do
+/// mesmo tamanho, sem passar por RGB (uma passada, sem arredondamento duplo). Devolve
+/// `Ok(false)` se não se aplica (outro formato, BT.709, largura ímpar, `out` pequeno) — aí
+/// use o caminho geral ([`Compositor`] + [`bgr24_to_yuyv`]).
+pub fn i420_to_yuyv(frame: &Frame<'_>, out: &mut [u8]) -> Result<bool> {
+    let Frame::I420 { y: yp, u, v, y_stride, u_stride, v_stride, width, height, matrix: YuvMatrix::Bt601 } = *frame else {
+        return Ok(false);
+    };
+    frame.validate()?;
+    let (w, h) = (width as usize, height as usize);
+    if !w.is_multiple_of(2) || out.len() < w * h * 2 {
+        return Ok(false);
+    }
+    for (row, dst) in out[..w * h * 2].chunks_exact_mut(w * 2).enumerate() {
+        let yr = &yp[row * y_stride..row * y_stride + w];
+        // croma 4:2:0 → 4:2:2: a mesma linha de croma vale para as duas linhas de luma
+        // (igual ao caminho via RGB)
+        let ur = &u[(row / 2) * u_stride..];
+        let vr = &v[(row / 2) * v_stride..];
+        for (i, (d, ys)) in dst.as_chunks_mut::<4>().0.iter_mut().zip(yr.as_chunks::<2>().0).enumerate() {
+            *d = [ys[0], ur[i], ys[1], vr[i]];
+        }
+    }
+    Ok(true)
 }
 
 /// Área onde a imagem entra na saída, mantendo a proporção (o resto fica preto).
@@ -329,6 +361,12 @@ impl Compositor {
     pub fn render(&mut self, frame: &Frame<'_>, out: &mut [u8], ow: usize, oh: usize, mirror: bool) -> Result<Fit> {
         frame.validate()?;
         let (sw, sh) = (frame.width() as usize, frame.height() as usize);
+        if sw == ow && sh == oh && !mirror && !matches!(frame, Frame::Bgr24 { .. }) && out.len() >= ow * oh * 3 {
+            // mesmo tamanho, sem espelho: converte direto na saída (sem o buffer intermediário
+            // nem a cópia linha a linha do redimensionador)
+            bgr24_into(frame, &mut out[..ow * oh * 3]);
+            return Ok(Fit { x: 0, y: 0, w: ow, h: oh });
+        }
         let f = match *frame {
             // BGR24 já está no formato certo: redimensiona direto da origem
             Frame::Bgr24 { data, stride, .. } => self.scaler.scale_bgr24(data, sw, sh, stride, out, ow, oh, mirror),
@@ -478,5 +516,69 @@ mod tests {
             let mid = ((f.y + f.h / 2) * 1280 + f.x + f.w / 2) * 3;
             assert_eq!(&out[mid..mid + 3], [50, 60, 70], "{w}×{h}");
         }
+    }
+
+    /// Imagem suave (dentro da gama RGB) em I420 BT.601, gerada a partir de BGR.
+    fn smooth_i420(w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let px = |x: usize, y: usize| -> (i32, i32, i32) {
+            let r = 40 + (x * 170 / w) as i32;
+            let g = 60 + (y * 150 / h) as i32;
+            let b = 200 - ((x + y) * 140 / (w + h)) as i32;
+            (r, g, b)
+        };
+        let mut yp = vec![0u8; w * h];
+        let (cw, ch) = (w / 2, h / 2);
+        let mut u = vec![0u8; cw * ch];
+        let mut v = vec![0u8; cw * ch];
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = px(x, y);
+                yp[y * w + x] = clamp_u8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+            }
+        }
+        for y in 0..ch {
+            for x in 0..cw {
+                let (r, g, b) = px(2 * x, 2 * y);
+                u[y * cw + x] = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                v[y * cw + x] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            }
+        }
+        (yp, u, v)
+    }
+
+    #[test]
+    fn i420_fast_paths_match_general_path() {
+        let (w, h) = (64, 48);
+        let (yp, u, v) = smooth_i420(w, h);
+        let frame = Frame::I420 { y: &yp, u: &u, v: &v, y_stride: w, u_stride: w / 2, v_stride: w / 2, width: w as u32, height: h as u32, matrix: YuvMatrix::Bt601 };
+
+        // caminho geral antigo: I420 → BGR24 → (escala identidade) → YUYV
+        let mut tmp = Vec::new();
+        to_bgr24(&frame, &mut tmp).unwrap();
+        let mut old_bgr = vec![0u8; w * h * 3];
+        Scaler::new().scale_bgr24(&tmp, w, h, w * 3, &mut old_bgr, w, h, false);
+        let mut old_yuyv = vec![0u8; w * h * 2];
+        bgr24_to_yuyv(&old_bgr, w, h, &mut old_yuyv);
+
+        // compositor com o atalho de mesmo tamanho: BGR idêntico ao caminho geral
+        let mut fast_bgr = vec![0u8; w * h * 3];
+        let f = Compositor::new().render(&frame, &mut fast_bgr, w, h, false).unwrap();
+        assert_eq!(f, Fit { x: 0, y: 0, w, h });
+        assert_eq!(fast_bgr, old_bgr);
+
+        // I420 → YUYV direto: dentro da tolerância do arredondamento duplo do caminho antigo
+        let mut fast_yuyv = vec![0u8; w * h * 2];
+        assert!(i420_to_yuyv(&frame, &mut fast_yuyv).unwrap());
+        let max = old_yuyv.iter().zip(&fast_yuyv).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+        assert!(max <= 3, "diferença máxima {max}");
+        // luma exata (sem ida e volta por RGB)
+        assert_eq!(fast_yuyv[0], yp[0]);
+        assert_eq!(fast_yuyv[2], yp[1]);
+
+        // fora do caminho rápido: BT.709 e largura ímpar
+        let bt709 = Frame::I420 { y: &yp, u: &u, v: &v, y_stride: w, u_stride: w / 2, v_stride: w / 2, width: w as u32, height: h as u32, matrix: YuvMatrix::Bt709 };
+        assert!(!i420_to_yuyv(&bt709, &mut fast_yuyv).unwrap());
+        let odd = Frame::I420 { y: &yp, u: &u, v: &v, y_stride: w, u_stride: w / 2, v_stride: w / 2, width: 63, height: h as u32, matrix: YuvMatrix::Bt601 };
+        assert!(!i420_to_yuyv(&odd, &mut fast_yuyv).unwrap());
     }
 }

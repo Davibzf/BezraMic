@@ -29,7 +29,7 @@ class ScreenshotTest {
     private val addrs = listOf(NetAddress("Wi-Fi", "192.168.0.14"))
 
     private fun shot(name: String, ui: UiState, level: Float = 0f) {
-        rule.setContent { BezraTheme { MainScreen(ui, level, settings, noop, livePreview = false) } }
+        rule.setContent { BezraTheme { MainScreen(ui, { level }, settings, noop, livePreview = false) } }
         rule.onRoot().captureRoboImage("build/outputs/roborazzi/$name.png")
     }
 

@@ -30,6 +30,12 @@ use crate::protocol::*;
 use crate::yuv::{Rotation, VideoFrame};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Cada tentativa de connect dura no máximo isto: entre elas o pedido de parada é checado
+/// (o socket só fica visível para o `stop()` depois de conectar).
+const CONNECT_SLICE: Duration = Duration::from_millis(250);
+/// Teto da fila de decodificação (itens e bytes de unidades de acesso).
+const QUEUE_MAX_ITEMS: usize = 256;
+const QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_EVERY: Duration = Duration::from_millis(200);
 /// Sem nenhum byte por esse tempo enquanto o celular diz "transmitindo": canal morto, reconecta.
@@ -469,6 +475,9 @@ struct Shared {
     streaming: Arc<AtomicBool>,
     queue: Mutex<DecodeQueue>,
     queue_cv: Condvar,
+    /// Este cliente chegou a marcar `channel_connected` (só então o `stop()` desmarca: um
+    /// cliente parado fora da trava não apaga o estado de um cliente novo).
+    connected: AtomicBool,
     au_pool: Mutex<Vec<Vec<u8>>>,
 }
 
@@ -490,6 +499,54 @@ enum Item {
 #[derive(Default)]
 struct DecodeQueue {
     items: VecDeque<Item>,
+    /// Soma dos tamanhos das unidades de acesso na fila.
+    bytes: usize,
+}
+
+impl DecodeQueue {
+    /// Enfileira com trava de segurança (itens e bytes): nunca acumula sem limite (o
+    /// decodificador descarta o excesso, mas se ele travar de vez a memória não cresce).
+    /// Só quadros são descartados (os mais antigos, devolvidos em `dropped`); configs e
+    /// resets pendentes valem para os quadros seguintes — se a fila só tiver eles, fica o
+    /// último de cada tipo.
+    fn push(&mut self, it: Item, dropped: &mut Vec<Vec<u8>>) {
+        if let Item::Frame { au, .. } = &it {
+            self.bytes += au.len();
+        }
+        self.items.push_back(it);
+        while self.items.len() > QUEUE_MAX_ITEMS || self.bytes > QUEUE_MAX_BYTES {
+            match self.items.iter().position(|i| matches!(i, Item::Frame { .. })) {
+                Some(i) => {
+                    if let Some(Item::Frame { au, .. }) = self.items.remove(i) {
+                        self.bytes -= au.len();
+                        dropped.push(au);
+                    }
+                }
+                None => {
+                    self.compact_controls();
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Fila só com configs/resets: mantém o último de cada tipo, na ordem original.
+    fn compact_controls(&mut self) {
+        let last_cfg = self.items.iter().rposition(|i| matches!(i, Item::Config(_)));
+        let last_reset = self.items.iter().rposition(|i| matches!(i, Item::Reset));
+        let mut idx = 0;
+        self.items.retain(|_| {
+            let keep = Some(idx) == last_cfg || Some(idx) == last_reset;
+            idx += 1;
+            keep
+        });
+    }
+
+    /// Tira tudo da fila.
+    fn drain_into(&mut self, out: &mut Vec<Item>) {
+        out.extend(self.items.drain(..));
+        self.bytes = 0;
+    }
 }
 
 /// Cliente do canal de vídeo (threads de rede e de decodificação). Pare com [`VideoClient::stop`]
@@ -520,6 +577,7 @@ impl VideoClient {
             events,
             streaming,
             queue: Mutex::new(DecodeQueue::default()),
+            connected: AtomicBool::new(false),
             queue_cv: Condvar::new(),
             au_pool: Mutex::new(Vec::new()),
         });
@@ -569,7 +627,9 @@ impl VideoClient {
         if let Some(h) = self.dec.take() {
             let _ = h.join();
         }
-        self.shared.hub.stats.with(|s| s.channel_connected = false);
+        if self.shared.connected.swap(false, Relaxed) {
+            self.shared.hub.stats.with(|s| s.channel_connected = false);
+        }
     }
 }
 
@@ -610,7 +670,9 @@ fn net_loop(sh: &Shared, p: &VideoChannelParams) {
         let mut got_frames = false;
         let res = stream_once(sh, p, &mut got_frames);
         *sh.sock.lock() = None;
-        sh.hub.stats.with(|s| s.channel_connected = false);
+        if sh.connected.swap(false, Relaxed) {
+            sh.hub.stats.with(|s| s.channel_connected = false);
+        }
         if sh.stop.load(Relaxed) {
             break;
         }
@@ -635,14 +697,30 @@ fn next_backoff(prev: Duration, got_frames: bool) -> Duration {
     }
 }
 
-fn connect(addr: &SocketAddr) -> std::io::Result<TcpStream> {
+/// Conecta em fatias de [`CONNECT_SLICE`] até [`CONNECT_TIMEOUT`], desistindo assim que a
+/// parada for pedida: o `stop()` (que espera esta thread) nunca fica preso por 3 s.
+fn connect(addr: &SocketAddr, stop: &AtomicBool) -> std::io::Result<TcpStream> {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-    let s = Socket::new(Domain::for_address(*addr), Type::STREAM, Some(Protocol::TCP))?;
-    // antes do connect: a escala da janela TCP é negociada no SYN
-    let _ = s.set_recv_buffer_size(RECV_BUFFER);
-    s.set_tcp_nodelay(true)?;
-    s.connect_timeout(&SockAddr::from(*addr), CONNECT_TIMEOUT)?;
-    Ok(s.into())
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        if stop.load(Relaxed) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        // socket novo a cada tentativa: depois de um connect que expirou o estado é indefinido
+        let s = Socket::new(Domain::for_address(*addr), Type::STREAM, Some(Protocol::TCP))?;
+        // antes do connect: a escala da janela TCP é negociada no SYN
+        let _ = s.set_recv_buffer_size(RECV_BUFFER);
+        s.set_tcp_nodelay(true)?;
+        match s.connect_timeout(&SockAddr::from(*addr), left.min(CONNECT_SLICE)) {
+            Ok(()) => return Ok(s.into()),
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Leitura com prazo absoluto e atenção ao pedido de parada (um celular que manda um byte por
@@ -663,7 +741,11 @@ impl Read for Bounded<'_> {
 }
 
 fn stream_once(sh: &Shared, p: &VideoChannelParams, got_frames: &mut bool) -> Result<(), ProtoError> {
-    let mut tcp = connect(&p.addr)?;
+    let mut tcp = match connect(&p.addr, &sh.stop) {
+        Ok(t) => t,
+        Err(_) if sh.stop.load(Relaxed) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
     tcp.set_read_timeout(Some(POLL_EVERY))?;
     tcp.set_write_timeout(Some(WRITE_TIMEOUT))?;
     *sh.sock.lock() = Some(tcp.try_clone()?);
@@ -671,6 +753,7 @@ fn stream_once(sh: &Shared, p: &VideoChannelParams, got_frames: &mut bool) -> Re
         return Ok(());
     }
     tcp.write_all(&video_hello(p.session_id, &p.mac_v))?;
+    sh.connected.store(true, Relaxed);
     sh.hub.stats.with(|s| s.channel_connected = true);
     sh.emit(MediaEvent::VideoChannel { connected: true, message: String::new() });
     push_item(sh, Item::Reset);
@@ -738,18 +821,15 @@ fn stream_once(sh: &Shared, p: &VideoChannelParams, got_frames: &mut bool) -> Re
 }
 
 fn push_item(sh: &Shared, it: Item) {
-    let mut q = sh.queue.lock();
-    q.items.push_back(it);
-    // trava de segurança: nunca acumula sem limite (o decodificador descarta o excesso, mas
-    // se ele travar de vez a memória não cresce)
-    while q.items.len() > 256 {
-        if let Some(Item::Frame { au, .. }) = q.items.pop_front() {
-            sh.hub.stats.with(|s| s.frames_dropped += 1);
+    let mut dropped = Vec::new();
+    sh.queue.lock().push(it, &mut dropped);
+    sh.queue_cv.notify_one();
+    if !dropped.is_empty() {
+        sh.hub.stats.with(|s| s.frames_dropped += dropped.len() as u64);
+        for au in dropped {
             recycle_au(sh, au);
         }
     }
-    drop(q);
-    sh.queue_cv.notify_one();
 }
 
 fn recycle_au(sh: &Shared, au: Vec<u8>) {
@@ -924,7 +1004,7 @@ fn decode_loop(sh: &Shared, opts: VideoOptions) {
             if q.items.is_empty() {
                 sh.queue_cv.wait_for(&mut q, Duration::from_millis(250));
             }
-            batch.extend(q.items.drain(..));
+            q.drain_into(&mut batch);
         }
         if batch.is_empty() {
             continue;
@@ -1032,6 +1112,69 @@ fn decode_loop(sh: &Shared, opts: VideoOptions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cfg_item(w: u16) -> Item {
+        Item::Config(Arc::new(VideoConfig { codec: VIDEO_CODEC_H264, width: w, height: 240, rotation: 0, mirror: false, fps: 30, sps_pps: vec![] }))
+    }
+
+    fn frame_item(seq: u32, size: usize) -> Item {
+        Item::Frame { seq, ts: 0, key: false, au: vec![0; size] }
+    }
+
+    #[test]
+    fn queue_overflow_drops_only_frames() {
+        let mut q = DecodeQueue::default();
+        let mut dropped = Vec::new();
+        q.push(Item::Reset, &mut dropped);
+        q.push(cfg_item(320), &mut dropped);
+        for seq in 0..1000 {
+            q.push(frame_item(seq, 10), &mut dropped);
+        }
+        assert!(q.items.len() <= QUEUE_MAX_ITEMS);
+        assert_eq!(dropped.len(), 1000 + 2 - QUEUE_MAX_ITEMS);
+        assert!(matches!(q.items[0], Item::Reset), "reset pendente preservado");
+        assert!(matches!(&q.items[1], Item::Config(c) if c.width == 320), "config pendente preservada");
+        // os quadros que ficaram são os mais novos
+        assert!(matches!(q.items.back(), Some(Item::Frame { seq: 999, .. })));
+
+        // teto por bytes
+        let mut q = DecodeQueue::default();
+        let mut dropped = Vec::new();
+        q.push(cfg_item(640), &mut dropped);
+        for seq in 0..100 {
+            q.push(frame_item(seq, 1024 * 1024), &mut dropped);
+        }
+        assert!(q.bytes <= QUEUE_MAX_BYTES);
+        assert_eq!(q.bytes, (q.items.len() - 1) * 1024 * 1024);
+        assert!(matches!(q.items[0], Item::Config(_)));
+        let mut out = Vec::new();
+        q.drain_into(&mut out);
+        assert_eq!(q.bytes, 0);
+
+        // só configs/resets (par hostil): fica o último de cada tipo
+        let mut q = DecodeQueue::default();
+        for i in 0..1000u16 {
+            q.push(cfg_item(i), &mut dropped);
+            q.push(Item::Reset, &mut dropped);
+        }
+        assert!(q.items.len() <= QUEUE_MAX_ITEMS);
+        assert!(q.items.iter().any(|i| matches!(i, Item::Config(c) if c.width == 999)));
+    }
+
+    #[test]
+    fn connect_gives_up_quickly_on_stop() {
+        // endereço não roteável: o connect ficaria pendurado até o prazo inteiro
+        let addr: SocketAddr = "10.255.255.1:48652".parse().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let t0 = Instant::now();
+        let h = thread::spawn(move || connect(&addr, &s2));
+        thread::sleep(Duration::from_millis(100));
+        stop.store(true, Relaxed);
+        let r = h.join().unwrap();
+        assert!(r.is_err());
+        assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+    }
 
     #[test]
     fn keyframe_requests_are_rate_limited() {

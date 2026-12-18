@@ -180,7 +180,9 @@ fn get_following_redirects(url: &str) -> Result<ureq::Response, String> {
         if !allowed_host(&url) {
             return Err("download redirecionado para um endereço inesperado".into());
         }
-        let resp = agent.get(&url).timeout(Duration::from_secs(600)).call().map_err(|e| format!("falha no download: {e}"))?;
+        // sem prazo total: em conexão lenta o download levaria mais que qualquer prazo fixo e
+        // recomeçaria do zero a cada 6 h; o agente já desiste após 30 s sem receber nada
+        let resp = agent.get(&url).call().map_err(|e| format!("falha no download: {e}"))?;
         if !(300..400).contains(&resp.status()) {
             return Ok(resp);
         }

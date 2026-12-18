@@ -40,14 +40,14 @@
       <div class="card connect-card">
         <div class="card-head">
           <span class="eyebrow index">01 · Conexão</span>
-          <div class="segmented" role="tablist" id="tabs">
-            <button role="tab" data-tab="wifi" class="active"><svg><use href="#i-wifi"/></svg>Wi-Fi</button>
-            <button role="tab" data-tab="usb"><svg><use href="#i-usb"/></svg>Cabo USB</button>
+          <div class="segmented" role="tablist" id="tabs" aria-label="Tipo de conexão">
+            <button role="tab" data-tab="wifi" class="active" id="tab-wifi" aria-selected="true" aria-controls="panel-wifi"><svg><use href="#i-wifi"/></svg>Wi-Fi</button>
+            <button role="tab" data-tab="usb" id="tab-usb" aria-selected="false" aria-controls="panel-usb" tabindex="-1"><svg><use href="#i-usb"/></svg>Cabo USB</button>
           </div>
         </div>
 
         <!-- Wi-Fi -->
-        <div class="tab-panel" data-panel="wifi">
+        <div class="tab-panel" data-panel="wifi" id="panel-wifi" role="tabpanel" aria-labelledby="tab-wifi">
           <div class="list-head">
             <h3>Celulares na rede</h3>
             <span class="scan" id="scan-indicator"><i></i>procurando</span>
@@ -73,7 +73,7 @@
         </div>
 
         <!-- USB -->
-        <div class="tab-panel hidden" data-panel="usb">
+        <div class="tab-panel hidden" data-panel="usb" id="panel-usb" role="tabpanel" aria-labelledby="tab-usb">
           <div class="list-head">
             <h3>Celulares no cabo</h3>
             <button class="btn ghost sm" id="usb-refresh"><svg><use href="#i-refresh"/></svg>Atualizar</button>
@@ -275,25 +275,25 @@
         <p class="hint" id="out-hint">Nos seus apps (Discord, OBS, Meet, Zoom…), escolha <b>CABLE Output</b> como microfone.</p>
         <div class="noise">
           <div class="ctrl-head"><span class="eyebrow">Redução de ruído</span><span class="mono val" id="noise-val"></span></div>
-          <div class="segmented small" id="noise">
-            <button data-v="off">Desligada</button>
-            <button data-v="soft">Suave</button>
-            <button data-v="normal">IA</button>
-            <button data-v="strong">Máxima</button>
+          <div class="segmented small" id="noise" role="radiogroup" aria-label="Redução de ruído">
+            <button data-v="off" role="radio">Desligada</button>
+            <button data-v="soft" role="radio">Suave</button>
+            <button data-v="normal" role="radio">IA</button>
+            <button data-v="strong" role="radio">Máxima</button>
           </div>
           <p class="hint" id="noise-hint"></p>
         </div>
         <div class="controls">
         <div class="ctrl">
           <div class="ctrl-head"><span class="eyebrow">Ganho</span><span class="mono val" id="gain-val">0 dB</span></div>
-          <input type="range" id="gain" min="-24" max="24" step="0.5" value="0" />
+          <input type="range" id="gain" min="-24" max="24" step="0.5" value="0" aria-label="Ganho do microfone" />
         </div>
         <div class="ctrl">
           <div class="ctrl-head"><span class="eyebrow">Latência</span><span class="mono val" id="lat-val"></span></div>
-          <div class="segmented small" id="latency">
-            <button data-v="ultra">Mínima</button>
-            <button data-v="balanced">Padrão</button>
-            <button data-v="stable">Estável</button>
+          <div class="segmented small" id="latency" role="radiogroup" aria-label="Latência">
+            <button data-v="ultra" role="radio">Mínima</button>
+            <button data-v="balanced" role="radio">Padrão</button>
+            <button data-v="stable" role="radio">Estável</button>
           </div>
         </div>
         <div class="ctrl">
@@ -342,7 +342,7 @@
         <label class="pref"><div><strong>Conectar ao abrir</strong><span>Conecta ao último celular pareado assim que ele aparecer.</span></div><span class="switch"><input type="checkbox" data-pref="connectOnStart" /><i></i></span></label>
         <label class="pref"><div><strong>Iniciar minimizado</strong><span>Abre direto na bandeja do sistema.</span></div><span class="switch"><input type="checkbox" data-pref="startMinimized" /><i></i></span></label>
         <label class="pref"><div><strong>Fechar para a bandeja</strong><span>O X esconde a janela e o microfone continua funcionando.</span></div><span class="switch"><input type="checkbox" data-pref="closeToTray" /><i></i></span></label>
-        <div class="pref static"><div><strong>Atalho de mudo</strong><span>Funciona em qualquer app, mesmo com a janela escondida.</span></div><kbd class="mono" id="shortcut">Ctrl + Shift + M</kbd></div>
+        <div class="pref static"><div><strong>Atalho de mudo</strong><span>Funciona em qualquer app, mesmo com a janela escondida.</span><span class="shortcut-warn hidden" id="shortcut-warn" role="status"></span></div><kbd class="mono" id="shortcut">Ctrl + Shift + M</kbd></div>
       </div>
       <div class="about">
         <img src="img/bezratech-logo-on-dark.png" alt="Bezratech" class="about-logo" />

@@ -76,6 +76,12 @@ impl SoftcamBackend {
         Ok(())
     }
 
+    /// O softcam só aceita BGR24: sem atalho (o [`crate::Compositor`] já converte direto na
+    /// tela quando o tamanho é o mesmo).
+    pub(crate) fn send_direct(&mut self, _frame: &crate::Frame<'_>) -> Result<bool> {
+        Ok(false)
+    }
+
     pub(crate) fn is_connected(&self) -> bool {
         // SAFETY: handle válido até o Drop.
         unsafe { (self.is_connected)(self.handle) }

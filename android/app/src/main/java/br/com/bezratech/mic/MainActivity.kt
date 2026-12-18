@@ -16,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -42,6 +43,30 @@ class MainActivity : ComponentActivity() {
     }
 
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { cameraAnswered(it) }
+
+    /** Notificações (Android 13+): pedidas uma vez ao ligar; com ou sem elas, o serviço liga. */
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (startAfterGrant && micGranted()) MicService.start(this)
+        startAfterGrant = false
+    }
+
+    /**
+     * Liga o serviço. Se o microfone já estava permitido, a notificação nunca foi pedida junto
+     * (Android 13+): pergunta uma vez (lembrado nas preferências) e liga de qualquer jeito.
+     */
+    private fun startService() {
+        val prefs = getSharedPreferences("bezra_ui", MODE_PRIVATE)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            !prefs.getBoolean("asked_notifications", false)
+        ) {
+            prefs.edit().putBoolean("asked_notifications", true).apply()
+            startAfterGrant = true
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        MicService.start(this)
+    }
 
     private fun micGranted() =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -93,6 +118,8 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(0xFF141413.toInt()),
         )
         super.onCreate(savedInstanceState)
+        // o pedido de permissão sobrevive ao giro da tela: sem isso, o "liga depois de permitir" se perdia
+        startAfterGrant = savedInstanceState?.getBoolean(KEY_START_AFTER_GRANT) ?: false
         MicState.init(this)
         hasMic = micGranted()
         syncCamera()
@@ -100,7 +127,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             BezraTheme {
                 val ui by MicState.ui.collectAsStateWithLifecycle()
-                val level by MicState.level.collectAsStateWithLifecycle()
+                // nível lido só onde é desenhado (~33×/s): o resto da tela não recompõe junto
+                val levelState = MicState.level.collectAsStateWithLifecycle()
+                val level = remember(levelState) { { levelState.value } }
                 val settings by MicState.settings.collectAsStateWithLifecycle()
                 val update by Updater.state.collectAsStateWithLifecycle()
                 val s = settings ?: return@BezraTheme
@@ -118,17 +147,22 @@ class MainActivity : ComponentActivity() {
                         Actions(
                             toggleActive = {
                                 if (ui.phase == Phase.OFF) {
-                                    if (micGranted()) MicService.start(this) else requestPermissions(thenStart = true)
+                                    if (micGranted()) startService() else requestPermissions(thenStart = true)
                                 } else {
                                     MicService.send(this, MicService.ACTION_STOP)
                                 }
                             },
                             toggleMute = { MicService.send(this, MicService.ACTION_MUTE) },
-                            newPin = { MicState.regeneratePin(this) },
+                            newPin = {
+                                MicState.regeneratePin(this)
+                                // derruba o PC conectado com o PIN antigo e zera os bloqueios
+                                MicService.send(this, MicService.ACTION_PIN_CHANGED)
+                            },
                             updateSettings = { n ->
                                 MicState.saveSettings(this, n)
                                 MicService.send(this, MicService.ACTION_SETTINGS)
                             },
+                            previewGain = { db -> MicState.previewGain(db) },
                             allowCamera = { requestCamera() },
                             switchCamera = { MicService.send(this, MicService.ACTION_SWITCH_CAMERA) },
                             startUpdate = { Updater.start(this) },
@@ -150,5 +184,16 @@ class MainActivity : ComponentActivity() {
         hasMic = micGranted()
         syncCamera()
         Updater.onResume(this)
+        // o serviço não confere os endereços sozinho quando ocioso: atualiza ao abrir o app
+        MicService.send(this, MicService.ACTION_REFRESH)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_START_AFTER_GRANT, startAfterGrant)
+    }
+
+    private companion object {
+        const val KEY_START_AFTER_GRANT = "start_after_grant"
     }
 }

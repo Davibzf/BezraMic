@@ -101,10 +101,17 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &PathBuf) -> Settings {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let Ok(text) = fs::read_to_string(path) else { return Settings::default() };
+        match serde_json::from_str(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                // arquivo estragado: guarda uma cópia (com os pareamentos) antes de usar o padrão,
+                // senão a próxima gravação apagaria tudo sem deixar rastro
+                log::warn!("settings.json ilegível ({e}); usando o padrão");
+                set_aside_bad(path);
+                Settings::default()
+            }
+        }
     }
 
     /// Grava de forma atômica (arquivo temporário + rename) para nunca corromper.
@@ -150,6 +157,25 @@ impl Settings {
     }
 }
 
+/// Renomeia o arquivo ilegível para `settings.json.bad-<segundos unix>`.
+fn set_aside_bad(path: &Path) {
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut bad = path.as_os_str().to_owned();
+    bad.push(format!(".bad-{ts}"));
+    // no Windows o antivírus/indexador pode estar com o arquivo aberto por um instante
+    let tries = if cfg!(windows) { 3 } else { 1 };
+    for i in 0..tries {
+        match fs::rename(path, &bad) {
+            Ok(()) => {
+                log::warn!("cópia do arquivo ilegível: {}", Path::new(&bad).display());
+                return;
+            }
+            Err(e) if i + 1 == tries => log::warn!("não consegui guardar o settings.json ilegível: {e}"),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
 /// Cria/trunca o arquivo legível só pelo dono (Unix) e grava tudo no disco.
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut opts = fs::OpenOptions::new();
@@ -187,6 +213,20 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keeps_unreadable_file_aside() {
+        let dir = std::env::temp_dir().join(format!("bzmic-settings-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, b"{ \"devices\": [ estragado").unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
+        assert!(!path.exists());
+        let bad: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(bad.iter().any(|n| n.starts_with("settings.json.bad-")), "{bad:?}");
         let _ = fs::remove_dir_all(dir);
     }
 

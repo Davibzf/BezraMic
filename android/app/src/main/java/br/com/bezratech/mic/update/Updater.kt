@@ -13,6 +13,8 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.content.pm.PackageInfoCompat
 import br.com.bezratech.mic.BuildConfig
+import br.com.bezratech.mic.state.MicState
+import br.com.bezratech.mic.state.Phase
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,7 +32,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Segurança: só HTTPS do GitHub (inclusive nos redirecionamentos), exige e confere tamanho e
  * SHA-256 informados pelo GitHub (de novo ao gravar na sessão do instalador, contra troca do
  * arquivo entre a conferência e a instalação), exige o mesmo pacote com versionCode maior
- * (sem downgrade) e a mesma chave de assinatura do app instalado.
+ * (sem downgrade) e a mesma chave de assinatura do app instalado. Com o certificado oficial
+ * fixado no build ([BuildConfig.RELEASE_CERT_SHA256]), APK assinado por outra chave é recusado
+ * (nunca vira "reinstale").
+ *
+ * Nunca instala durante uma transmissão: a instalação fecha o app e derruba o PC.
  */
 object Updater {
     private const val API = "https://api.github.com/repos/Davibzf/BezraMic/releases/latest"
@@ -38,6 +44,7 @@ object Updater {
     private const val ASSET = "BezraMic-Android.apk"
     /** Limite de sanidade: o APK tem poucos MB; um tamanho absurdo na API não enche o disco. */
     private const val MAX_APK_BYTES = 200L * 1024 * 1024
+    internal const val UNOFFICIAL = "O arquivo baixado não tem a assinatura oficial do Bezra Mic. Não instale."
 
     enum class Stage { IDLE, AVAILABLE, DOWNLOADING, NEEDS_PERMISSION, INSTALLING, NEEDS_REINSTALL, ERROR }
 
@@ -140,9 +147,13 @@ object Updater {
 
     private fun apkFile(ctx: Context) = File(ctx.cacheDir, "update/$ASSET")
 
+    /** Transmitindo para o PC: a instalação mataria a transmissão. */
+    private fun streaming() = MicState.ui.value.phase == Phase.STREAMING
+
     /** Botão "Atualizar": baixa (se preciso) e instala. */
     fun start(ctx: Context) {
         val r = remote ?: return
+        if (streaming()) return // a tela mostra "Termine a transmissão para atualizar"
         if (!busy.compareAndSet(false, true)) return
         val app = ctx.applicationContext
         set { it.copy(stage = Stage.DOWNLOADING, progress = 0f, message = null) }
@@ -227,6 +238,25 @@ object Updater {
         return sigs.orEmpty().map { s -> hex(MessageDigest.getInstance("SHA-256").digest(s.toByteArray())) }.toSet()
     }
 
+    /**
+     * `false` se há certificado oficial fixado no build e o APK não foi assinado por ele.
+     * Sem certificado fixado, aceita (decide a comparação com o app instalado).
+     */
+    internal fun matchesPinnedCert(signers: Set<String>, pinned: String = BuildConfig.RELEASE_CERT_SHA256): Boolean =
+        pinned.isEmpty() || signers.any { it.equals(pinned, ignoreCase = true) }
+
+    @Suppress("DEPRECATION")
+    private fun archiveSigners(ctx: Context, apk: File): Set<String> {
+        val flag = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+        return signatures(runCatching { ctx.packageManager.getPackageArchiveInfo(apk.path, flag) }.getOrNull())
+    }
+
+    private fun rejectUnofficial(apk: File) {
+        Log.w("BezraMic", "atualização: APK sem a assinatura oficial")
+        apk.delete()
+        set { it.copy(stage = Stage.ERROR, message = UNOFFICIAL) }
+    }
+
     @Suppress("DEPRECATION")
     private fun proceed(ctx: Context, apk: File, sha: String) {
         val pm = ctx.packageManager
@@ -240,6 +270,11 @@ object Updater {
         }
         val mine = signatures(installed)
         val theirs = signatures(archive)
+        if (!matchesPinnedCert(theirs)) {
+            // com o certificado oficial conhecido, chave diferente é arquivo adulterado: nunca sugere reinstalar
+            rejectUnofficial(apk)
+            return
+        }
         if (theirs.isEmpty() || mine.intersect(theirs).isEmpty()) {
             // versões antigas foram assinadas com chaves temporárias: o Android não aceita por cima
             set { it.copy(stage = Stage.NEEDS_REINSTALL, message = null) }
@@ -247,6 +282,11 @@ object Updater {
         }
         if (!pm.canRequestPackageInstalls()) {
             set { it.copy(stage = Stage.NEEDS_PERMISSION) }
+            return
+        }
+        // a transmissão pode ter começado durante o download: o APK fica guardado para depois
+        if (streaming()) {
+            set { it.copy(stage = Stage.AVAILABLE) }
             return
         }
         install(ctx, apk, sha)
@@ -324,7 +364,9 @@ object Updater {
             else -> {
                 val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "código $status"
                 if (status == PackageInstaller.STATUS_FAILURE_CONFLICT || status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE) {
-                    set { it.copy(stage = Stage.NEEDS_REINSTALL) }
+                    val apk = apkFile(ctx)
+                    if (!matchesPinnedCert(archiveSigners(ctx, apk))) rejectUnofficial(apk)
+                    else set { it.copy(stage = Stage.NEEDS_REINSTALL) }
                 } else {
                     set { it.copy(stage = Stage.ERROR, message = "O Android não instalou: $msg") }
                 }

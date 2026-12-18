@@ -65,7 +65,8 @@ impl AudioEngine {
             .name("bzmic-audio".into())
             .spawn(move || {
                 let mut main: Option<(cpal::Stream, Arc<AtomicBool>, Instant)> = None;
-                let mut monitor: Option<(cpal::Stream, Arc<AtomicBool>)> = None;
+                // (stream, falhou, taxa de entrada com que o anel foi criado)
+                let mut monitor: Option<(cpal::Stream, Arc<AtomicBool>, u32)> = None;
                 let mut want_main: Option<String> = None;
                 let mut want_monitor: Option<String> = None;
                 let mut retry_at: Option<Instant> = None;
@@ -93,9 +94,14 @@ impl AudioEngine {
                             reopen_main = true;
                         }
                     }
-                    if let Some((_, err)) = &monitor {
+                    if let Some((_, err, in_rate)) = &monitor {
                         if err.load(Relaxed) {
                             monitor = None;
+                            reopen_monitor = true;
+                        } else if *in_rate != playout.format().sample_rate {
+                            // nova conexão com outra taxa (`Playout::reset`): o retorno
+                            // reamostraria da taxa velha (tom e velocidade errados)
+                            log::info!("retorno: taxa de entrada mudou; reabrindo");
                             reopen_monitor = true;
                         }
                     }
@@ -140,12 +146,13 @@ impl AudioEngine {
                         g.monitor_error = None;
                         drop(g);
                         if let Some(name) = &want_monitor {
-                            let (tx, mut sink) = MonitorSink::pair(playout.format().sample_rate);
+                            let in_rate = playout.format().sample_rate;
+                            let (tx, mut sink) = MonitorSink::pair(in_rate);
                             match open_stream(Some(name), move |out, ch, rate| sink.render(out, ch, rate)) {
                                 Ok((s, info, err)) => {
                                     playout.set_monitor(Some(tx));
                                     st.lock().monitor = Some(info);
-                                    monitor = Some((s, err));
+                                    monitor = Some((s, err, in_rate));
                                 }
                                 Err(e) => st.lock().monitor_error = Some(e),
                             }

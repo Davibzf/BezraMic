@@ -191,7 +191,7 @@ impl State {
             gain: 1.0,
             muted: false,
             monitor: None,
-            voice: Voice::new(NoiseMode::Off),
+            voice: Voice::with_format(NoiseMode::Off, fmt.sample_rate, n),
         };
         s.recompute_target();
         s
@@ -488,18 +488,22 @@ impl Playout {
             (s.profile, s.voice.mode())
         };
         let mut fresh = State::new(fmt, profile);
-        fresh.voice = Voice::new(noise);
+        fresh.voice = Voice::with_format(noise, fmt.sample_rate, fmt.frame_samples);
         let mut s = self.state.lock();
+        while fresh.voice.mode() != s.voice.mode() {
+            // o modo mudou enquanto alocávamos: refaz (fora da trava) no modo atual e no
+            // formato novo — o processador antigo é do formato velho
+            let mode = s.voice.mode();
+            drop(s);
+            fresh.voice = Voice::with_format(mode, fmt.sample_rate, fmt.frame_samples);
+            s = self.state.lock();
+        }
         fresh.profile = s.profile;
         fresh.recompute_target();
         fresh.gain = s.gain;
         fresh.muted = s.muted;
         fresh.out_rate = s.out_rate;
         fresh.monitor = s.monitor.take();
-        if fresh.voice.mode() != s.voice.mode() {
-            // o modo mudou enquanto alocávamos: fica com o processador atual
-            std::mem::swap(&mut fresh.voice, &mut s.voice);
-        }
         let old = std::mem::replace(&mut *s, fresh);
         drop(s);
         drop(old);
@@ -538,9 +542,25 @@ impl Playout {
             return;
         }
         // cria o RNNoise (alocação) fora da trava e descarta o antigo também fora dela
-        let mut v = Voice::new(mode);
-        std::mem::swap(&mut self.state.lock().voice, &mut v);
-        drop(v);
+        let mut fmt = self.state.lock().fmt;
+        loop {
+            let mut v = Voice::with_format(mode, fmt.sample_rate, fmt.frame_samples);
+            let mut s = self.state.lock();
+            if s.fmt == fmt {
+                std::mem::swap(&mut s.voice, &mut v);
+                drop(s);
+                drop(v);
+                return;
+            }
+            // um reset trocou o formato no meio: refaz para o formato novo
+            fmt = s.fmt;
+        }
+    }
+
+    /// A redução de ruído está realmente atuando no formato atual? (`false` com o modo
+    /// desligado ou com taxa/quadro que o RNNoise não aceita — só o filtro de graves roda.)
+    pub fn noise_active(&self) -> bool {
+        self.state.lock().voice.active()
     }
 
     pub fn noise(&self) -> NoiseMode {
@@ -792,16 +812,26 @@ mod tests {
     #[test]
     fn resamples_to_44100() {
         let p = Playout::new(FMT, LatencyProfile::Ultra);
-        for seq in 0..50u32 {
+        // fluxo contínuo (um quadro por bloco de 10 ms da placa): sem descarte nem falta, só
+        // a reamostragem aparece na contagem
+        let mut seq = 0u32;
+        for _ in 0..5 {
             p.push(seq, Some(&sine_frame(seq)), true);
+            seq += 1;
         }
         let mut out = vec![0f32; 4410];
-        render_chunks(&p, &mut out, 1, 44100);
+        for c in out.chunks_mut(441) {
+            p.push(seq, Some(&sine_frame(seq)), true);
+            seq += 1;
+            p.render(c, 1, 44100);
+        }
+        assert_eq!(p.stats.underruns.load(Relaxed), 0);
         // conta cruzamentos por zero ≈ 2 × 440 Hz × 0,1 s = 88 (descontando o preenchimento inicial)
         // mede a partir do início do som (depois do pré-buffer)
         let start = out.iter().position(|v| v.abs() > 0.05).expect("sem áudio") + 200;
         assert!(out.len() - start > 1500, "pré-buffer longo demais: {start}");
         let zc = out[start..].windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        eprintln!("DBG start={start} dropped={} conc={} und={}", p.stats.dropped.load(Relaxed), p.stats.concealed.load(Relaxed), p.stats.underruns.load(Relaxed));
         let expected = 2.0 * 440.0 * (out.len() - start) as f64 / 44100.0;
         assert!((zc as f64 - expected).abs() <= 3.0, "zc={zc} esperado≈{expected}");
     }
@@ -923,6 +953,116 @@ mod tests {
                 assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
             }
         }
+    }
+
+    #[test]
+    fn target_never_exceeds_capacity() {
+        // quadros de 2,5 ms: capacidade de 160 ms, bem abaixo do teto de 400 ms
+        let fmt = StreamFormat { sample_rate: 48000, frame_samples: 120 };
+        let p = Playout::new(fmt, LatencyProfile::Stable);
+        let mut s = p.state.lock();
+        s.jitter = 0.25;
+        s.peak_jitter = 0.25;
+        s.underrun_bonus = 120.0;
+        s.recompute_target();
+        assert!(s.target_samples <= 0.75 * (CAP * 120) as f64 + 0.5, "alvo {}", s.target_samples);
+    }
+
+    /// Alvo alto (400 ms) + rajada que enche quase toda a fila: o descarte rápido (limitado à
+    /// capacidade) apara a fila sem ressincronizar (sem rebufferizar, integrador mantido).
+    #[test]
+    fn fast_drop_with_high_target_avoids_resync() {
+        let p = Playout::new(FMT, LatencyProfile::Stable);
+        let mut seq = 0u32;
+        let mut out = vec![0f32; N];
+        let force_high = |p: &Playout| {
+            let mut s = p.state.lock();
+            s.jitter = 0.2;
+            s.peak_jitter = 0.25;
+            s.underrun_bonus = 120.0;
+            s.recompute_target();
+        };
+        force_high(&p);
+        for _ in 0..45 {
+            p.push(seq, Some(&sine_frame(seq)), true);
+            seq += 1;
+        }
+        for _ in 0..20 {
+            force_high(&p);
+            p.push(seq, Some(&sine_frame(seq)), true);
+            seq += 1;
+            p.render(&mut out, 1, 48000);
+        }
+        assert!(p.stats.active.load(Relaxed));
+        p.state.lock().integ = 0.003;
+        // rajada: a fila passa do limite (60 quadros) mas sem saltar a janela de 64
+        let next = p.state.lock().next_seq;
+        while seq < next + 63 {
+            p.push(seq, Some(&sine_frame(seq)), true);
+            seq += 1;
+        }
+        force_high(&p);
+        p.render(&mut out, 1, 48000);
+        assert!(p.stats.dropped.load(Relaxed) > 0, "deveria descartar o excesso");
+        // mais pacotes da rajada: com o descarte, nenhum passa da janela
+        for _ in 0..10 {
+            p.push(seq, Some(&sine_frame(seq)), true);
+            seq += 1;
+        }
+        let s = p.state.lock();
+        assert!(!s.buffering, "não pode ter ressincronizado");
+        assert!(s.integ > 0.0, "integrador da deriva preservado");
+        assert_eq!(p.stats.underruns.load(Relaxed), 0);
+    }
+
+    /// Salto moderado (CAP..4·CAP): desliza a janela sem limpar; salto enorme: ressincroniza
+    /// mantendo ganho e mudo. Em nenhum caso a emenda estala.
+    #[test]
+    fn window_slide_and_resync_keep_settings() {
+        let p = Playout::new(FMT, LatencyProfile::Ultra);
+        p.set_gain_db(-6.0);
+        let mut out = vec![0f32; N];
+        let mut all = Vec::new();
+        for seq in 0..20u32 {
+            p.push(seq, Some(&sine_frame(seq)), true);
+        }
+        for _ in 0..5 {
+            p.render(&mut out, 1, 48000);
+            all.extend_from_slice(&out);
+        }
+        // salto moderado: os quadros seguintes chegam em sequência a partir de `base`
+        let base = p.state.lock().next_seq + 100;
+        for seq in base..base + 10 {
+            p.push(seq, Some(&sine_frame(seq)), true);
+        }
+        {
+            let s = p.state.lock();
+            assert!(!s.buffering, "salto moderado não ressincroniza");
+            assert_eq!(s.next_seq, base + 9 - (CAP as u32 - 1));
+        }
+        assert!(p.stats.dropped.load(Relaxed) > 0);
+        for _ in 0..30 {
+            p.render(&mut out, 1, 48000);
+            all.extend_from_slice(&out);
+        }
+        let max_step = all.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        assert!(max_step < 0.5, "estalo na emenda: {max_step}");
+
+        // salto enorme: ressincroniza, mas mantém ganho e mudo
+        p.set_muted(true);
+        let base = base + 10_000;
+        for seq in base..base + 20 {
+            p.push(seq, Some(&sine_frame(seq)), true);
+        }
+        {
+            let s = p.state.lock();
+            assert_eq!(s.next_seq, base);
+            assert!(s.muted);
+            assert!((s.gain - 10f32.powf(-6.0 / 20.0)).abs() < 1e-6);
+        }
+        let mut out = vec![0f32; N * 6];
+        render_chunks(&p, &mut out, 1, 48000);
+        assert!(out.iter().all(|v| *v == 0.0), "mudo deveria sobreviver à ressincronização");
     }
 
     #[test]

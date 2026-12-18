@@ -4,6 +4,9 @@
 //! Roda quadro a quadro (480 amostras a 48 kHz, o mesmo tamanho de quadro do protocolo),
 //! dentro do motor de reprodução, depois do jitter buffer: o celular continua mandando o
 //! áudio original e todo o processamento pesado fica no PC.
+//!
+//! O RNNoise só existe a 48 kHz: com outra taxa (ou quadro que não seja múltiplo de 480)
+//! fica só o filtro de graves, na taxa real, e [`Voice::active`] informa `false`.
 
 use nnnoiseless::DenoiseState;
 
@@ -91,6 +94,8 @@ impl HighPass {
 /// Processador de voz. Cria uma vez por conexão; `process` não aloca.
 pub struct Voice {
     mode: NoiseMode,
+    sample_rate: u32,
+    frame_samples: usize,
     hp: HighPass,
     rnn: Box<DenoiseState<'static>>,
     inp: Vec<f32>,
@@ -108,11 +113,25 @@ const SOFT_DRY: f32 = 0.25;
 /// Ganho mínimo do portão no modo forte (−40 dB).
 const GATE_FLOOR: f32 = 0.01;
 
+/// Taxa em que o RNNoise funciona.
+const RNN_RATE: u32 = 48_000;
+
 impl Voice {
+    /// Processador para o formato padrão (48 kHz, quadros de [`FRAME`]).
     pub fn new(mode: NoiseMode) -> Self {
+        Self::with_format(mode, RNN_RATE, FRAME)
+    }
+
+    /// Processador para o formato real do fluxo. Fora de 48 kHz / múltiplos de [`FRAME`] o
+    /// RNNoise não roda (só o filtro de graves, na taxa certa).
+    pub fn with_format(mode: NoiseMode, sample_rate: u32, frame_samples: usize) -> Self {
+        // filtro de 80 Hz só faz sentido abaixo de Nyquist
+        let fc = 80f32.min(sample_rate.max(1) as f32 * 0.25);
         Self {
             mode,
-            hp: HighPass::new(80.0, 48_000.0),
+            sample_rate,
+            frame_samples,
+            hp: HighPass::new(fc, sample_rate.max(1) as f32),
             rnn: DenoiseState::new(),
             inp: vec![0.0; FRAME],
             out: vec![0.0; FRAME],
@@ -129,8 +148,19 @@ impl Voice {
 
     pub fn set_mode(&mut self, mode: NoiseMode) {
         if mode != self.mode {
-            *self = Voice::new(mode);
+            *self = Voice::with_format(mode, self.sample_rate, self.frame_samples);
         }
+    }
+
+    /// Taxa e tamanho de quadro para os quais foi criado.
+    pub fn format(&self) -> (u32, usize) {
+        (self.sample_rate, self.frame_samples)
+    }
+
+    /// A redução de ruído (RNNoise) está realmente atuando neste formato? `false` com o modo
+    /// desligado ou com taxa/quadro que o RNNoise não aceita.
+    pub fn active(&self) -> bool {
+        self.mode != NoiseMode::Off && rnn_fits(self.sample_rate, self.frame_samples)
     }
 
     /// Probabilidade de voz do último quadro (0 a 1), para a interface.
@@ -138,11 +168,24 @@ impl Voice {
         self.vad
     }
 
-    /// Trata um quadro de [`FRAME`] amostras (escala ±1) no lugar.
+    /// Trata um quadro (escala ±1) no lugar. A 48 kHz, quadros múltiplos de [`FRAME`] passam
+    /// pelo RNNoise em pedaços de [`FRAME`]; nos outros formatos, só o filtro de graves.
     pub fn process(&mut self, frame: &mut [f32]) {
-        if self.mode == NoiseMode::Off || frame.len() != FRAME {
+        if self.mode == NoiseMode::Off || frame.is_empty() {
             return;
         }
+        if !rnn_fits(self.sample_rate, frame.len()) {
+            for s in frame.iter_mut() {
+                *s = self.hp.run(*s);
+            }
+            return;
+        }
+        for chunk in frame.as_chunks_mut::<FRAME>().0 {
+            self.process_chunk(chunk);
+        }
+    }
+
+    fn process_chunk(&mut self, frame: &mut [f32]) {
         for (d, s) in self.inp.iter_mut().zip(frame.iter()) {
             // o RNNoise trabalha na escala de 16 bits
             *d = self.hp.run(*s) * 32768.0;
@@ -189,6 +232,10 @@ impl Voice {
         }
         self.vad = vad;
     }
+}
+
+fn rnn_fits(sample_rate: u32, frame_samples: usize) -> bool {
+    sample_rate == RNN_RATE && frame_samples > 0 && frame_samples.is_multiple_of(FRAME)
 }
 
 #[cfg(test)]
@@ -286,6 +333,48 @@ mod tests {
         }
         println!("atraso do RNNoise: {} amostras", best.0);
         assert_eq!(best.0, FRAME, "o modo suave assume atraso de 1 quadro");
+    }
+
+    #[test]
+    fn active_only_where_rnnoise_runs() {
+        assert!(Voice::new(NoiseMode::Normal).active());
+        assert!(!Voice::new(NoiseMode::Off).active());
+        assert!(Voice::with_format(NoiseMode::Normal, 48_000, 960).active());
+        assert!(!Voice::with_format(NoiseMode::Normal, 16_000, 160).active());
+        assert!(!Voice::with_format(NoiseMode::Normal, 48_000, 240).active());
+        // 16 kHz: o filtro de graves roda na taxa real (1 kHz passa, 30 Hz cai)
+        let mut v = Voice::with_format(NoiseMode::Normal, 16_000, 160);
+        let tone16 = |f: f32, k: usize| -> Vec<f32> { (0..160).map(|i| 0.5 * (2.0 * std::f32::consts::PI * f * (k * 160 + i) as f32 / 16_000.0).sin()).collect() };
+        let (mut hi, mut lo) = (Vec::new(), Vec::new());
+        for k in 0..200 {
+            let mut a = tone16(1000.0, k);
+            v.process(&mut a);
+            if k >= 100 {
+                hi.extend_from_slice(&a);
+            }
+        }
+        let mut v = Voice::with_format(NoiseMode::Normal, 16_000, 160);
+        for k in 0..200 {
+            let mut a = tone16(30.0, k);
+            v.process(&mut a);
+            if k >= 100 {
+                lo.extend_from_slice(&a);
+            }
+        }
+        assert!((rms(&hi) / (0.5 * 0.707) - 1.0).abs() < 0.05);
+        assert!(rms(&lo) < 0.5 * 0.707 * 0.2);
+        // 48 kHz com quadros de 960: o RNNoise roda nos dois pedaços
+        let mut v = Voice::with_format(NoiseMode::Normal, 48_000, 960);
+        let mut seed = 3;
+        let mut tail = Vec::new();
+        for k in 0..150 {
+            let mut f = noise(960, 0.05, &mut seed);
+            v.process(&mut f);
+            if k >= 100 {
+                tail.extend_from_slice(&f);
+            }
+        }
+        assert!(20.0 * (rms(&tail) / (0.05 / 3f32.sqrt())).log10() < -15.0);
     }
 
     #[test]

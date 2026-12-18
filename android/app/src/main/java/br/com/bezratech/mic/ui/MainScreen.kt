@@ -18,6 +18,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import android.graphics.Matrix
 import android.graphics.RectF
@@ -53,7 +54,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -62,6 +66,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,6 +81,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -108,12 +116,15 @@ data class Actions(
     val allowCamera: () -> Unit = {},
     /** Atalho "trocar câmera": o celular troca e avisa o PC. */
     val switchCamera: () -> Unit = {},
+    /** Ganho enquanto o controle é arrastado (só em memória); ao soltar, vai por [updateSettings]. */
+    val previewGain: (Float) -> Unit = {},
 )
 
 @Composable
 fun MainScreen(
     ui: UiState,
-    level: Float,
+    /** Nível do microfone 0..1, lido só no botão (muda ~33×/s). */
+    level: () -> Float,
     settings: MicSettings,
     actions: Actions,
     update: Updater.State = Updater.State(),
@@ -132,7 +143,7 @@ fun MainScreen(
     ) {
         Header()
         AnimatedVisibility(update.stage != Updater.Stage.IDLE, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
-            UpdateCard(update, actions)
+            UpdateCard(update, actions, streaming = ui.phase == Phase.STREAMING)
         }
         Hero(ui, level, actions)
         AnimatedVisibility(ui.error != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
@@ -179,7 +190,7 @@ private fun BzCard(modifier: Modifier = Modifier, content: @Composable () -> Uni
 // ----------------------------------------------------------------- hero
 
 @Composable
-private fun Hero(ui: UiState, level: Float, actions: Actions) {
+private fun Hero(ui: UiState, level: () -> Float, actions: Actions) {
     val streaming = ui.phase == Phase.STREAMING
     Column(
         Modifier
@@ -232,8 +243,8 @@ private fun StatusPill(ui: UiState) {
         ui.phase == Phase.LISTENING -> Triple("Pronto para conectar", Bz.Coral300, Bz.Coral500.copy(alpha = .14f))
         else -> Triple("Desligado", Bz.Stone300, Bz.Charcoal750)
     }
-    val pulse = rememberInfiniteTransition(label = "pill")
-    val a by pulse.animateFloat(1f, if (ui.phase == Phase.OFF || ui.muted) 1f else .35f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "dot")
+    // animação infinita só quando o ponto pisca de verdade (desligado ou silenciado: parado)
+    val a = if (ui.phase == Phase.OFF || ui.muted) 1f else pulseAlpha()
     Row(
         Modifier.clip(CircleShape).background(bg).padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -245,12 +256,25 @@ private fun StatusPill(ui: UiState) {
 }
 
 @Composable
-private fun MicButton(ui: UiState, level: Float, onClick: () -> Unit) {
+private fun pulseAlpha(): Float {
+    val pulse = rememberInfiniteTransition(label = "pill")
+    val a by pulse.animateFloat(1f, .35f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "dot")
+    return a
+}
+
+/** Ondas de "procurando": só existem (e só animam) enquanto aguarda o computador. */
+@Composable
+private fun breathePhase(): State<Float> =
+    rememberInfiniteTransition(label = "breathe").animateFloat(0f, 1f, infiniteRepeatable(tween(2400, easing = LinearEasing)), label = "b")
+
+@Composable
+private fun MicButton(ui: UiState, level: () -> Float, onClick: () -> Unit) {
     val streaming = ui.phase == Phase.STREAMING
     val cameraOnly = streaming && !ui.audioOn
-    val lvl by animateFloatAsState(if (streaming && !ui.muted && ui.audioOn) level.coerceIn(0f, 1f) else 0f, tween(90), label = "lvl")
-    val breathe = rememberInfiniteTransition(label = "breathe")
-    val b by breathe.animateFloat(0f, 1f, infiniteRepeatable(tween(2400, easing = LinearEasing)), label = "b")
+    val voice = streaming && !ui.muted && ui.audioOn
+    // o nível só é lido aqui (e só transmitindo): o resto da tela não recompõe a cada quadro
+    val lvl by animateFloatAsState(if (voice) level().coerceIn(0f, 1f) else 0f, tween(90), label = "lvl")
+    val breathe = if (ui.phase == Phase.LISTENING) breathePhase() else null
     val fill by animateColorAsState(
         when {
             cameraOnly -> Bz.Coral600
@@ -260,6 +284,13 @@ private fun MicButton(ui: UiState, level: Float, onClick: () -> Unit) {
         }, tween(300), label = "fill"
     )
     val press = remember { MutableInteractionSource() }
+    val description = when {
+        ui.phase == Phase.OFF -> "Ativar microfone"
+        ui.phase == Phase.LISTENING -> "Desligar microfone"
+        cameraOnly -> "Só câmera: o microfone não está em uso"
+        ui.muted -> "Ativar som"
+        else -> "Silenciar"
+    }
     Box(Modifier.size(232.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
             val c = Offset(size.width / 2, size.height / 2)
@@ -276,7 +307,7 @@ private fun MicButton(ui: UiState, level: Float, onClick: () -> Unit) {
                 ui.phase == Phase.LISTENING -> {
                     // ondas suaves de "procurando"
                     for (i in 0 until 2) {
-                        val p = (b + i * 0.5f) % 1f
+                        val p = ((breathe?.value ?: 0f) + i * 0.5f) % 1f
                         drawCircle(Bz.Coral500.copy(alpha = (1f - p) * 0.35f), base + p * 36.dp.toPx(), c, style = Stroke(1.5.dp.toPx()))
                     }
                 }
@@ -290,7 +321,9 @@ private fun MicButton(ui: UiState, level: Float, onClick: () -> Unit) {
                 .clip(CircleShape)
                 .background(fill)
                 .then(if (ui.phase == Phase.OFF) Modifier.border(1.dp, Bz.Border, CircleShape) else Modifier)
-                .clickable(press, indication = null, role = Role.Button, onClick = onClick),
+                .semantics { contentDescription = description }
+                // só câmera: não há o que silenciar, o botão fica desativado
+                .clickable(press, indication = null, enabled = !cameraOnly, role = Role.Button, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
             val icon = when {
@@ -334,7 +367,7 @@ private fun PillButton(text: String, primary: Boolean, icon: ImageVector? = null
 // ----------------------------------------------------------------- atualização
 
 @Composable
-private fun UpdateCard(u: Updater.State, actions: Actions) {
+private fun UpdateCard(u: Updater.State, actions: Actions, streaming: Boolean = false) {
     val (title, text, button) = when (u.stage) {
         Updater.Stage.AVAILABLE -> Triple("Nova versão ${u.version}", "Atualize em um toque, sem sair do app.", "Atualizar")
         Updater.Stage.DOWNLOADING -> Triple("Baixando ${u.version}…", "${(u.progress * 100).roundToInt()}%", null)
@@ -366,7 +399,11 @@ private fun UpdateCard(u: Updater.State, actions: Actions) {
                 Text(title, style = BzType.label, color = Bz.Cream50)
                 Text(text, style = BzType.bodySm, color = Bz.Stone300)
             }
-            if (button != null) {
+            if (button != null && streaming) {
+                // instalar fecha o app e derruba a transmissão
+                Spacer(Modifier.width(12.dp))
+                Text("Termine a transmissão para atualizar", style = BzType.bodySm.copy(fontSize = 12.sp), color = Bz.Stone400, textAlign = TextAlign.End, modifier = Modifier.width(130.dp))
+            } else if (button != null) {
                 Spacer(Modifier.width(12.dp))
                 PillButton(button, primary = true, onClick = when (u.stage) {
                     Updater.Stage.NEEDS_PERMISSION -> actions.allowUpdates
@@ -600,13 +637,39 @@ private fun ConnectCard(ui: UiState, actions: Actions) {
                 )
             }
             val press = remember { MutableInteractionSource() }
+            var confirm by remember { mutableStateOf(false) }
             Row(
-                Modifier.clip(CircleShape).clickable(press, androidx.compose.material3.ripple(), onClick = actions.newPin).padding(horizontal = 12.dp, vertical = 8.dp),
+                Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(CircleShape)
+                    .clickable(press, androidx.compose.material3.ripple(), role = Role.Button) { confirm = true }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(BzIcons.Refresh, null, tint = Bz.Coral400, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Novo PIN", style = BzType.label.copy(fontSize = 13.sp), color = Bz.Coral400)
+            }
+            if (confirm) {
+                AlertDialog(
+                    onDismissRequest = { confirm = false },
+                    title = { Text("Gerar um novo PIN?") },
+                    text = {
+                        Text(
+                            if (ui.phase == Phase.STREAMING) "O computador conectado será desconectado agora e precisará do PIN novo para conectar de novo."
+                            else "Os computadores pareados vão precisar do PIN novo para conectar de novo."
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { confirm = false; actions.newPin() }) { Text("Gerar novo PIN", color = Bz.Coral400) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirm = false }) { Text("Cancelar", color = Bz.Stone300) }
+                    },
+                    containerColor = Bz.Charcoal800,
+                    titleContentColor = Bz.Cream50,
+                    textContentColor = Bz.Stone300,
+                )
             }
         }
         Text("O PIN só é pedido na primeira vez. Gerar um novo desconecta os PCs pareados.", style = BzType.bodySm.copy(fontSize = 12.sp), color = Bz.Stone400)
@@ -695,8 +758,11 @@ private fun AudioCard(s: MicSettings, actions: Actions) {
             Text("Ganho", style = BzType.label, color = Bz.Cream50, modifier = Modifier.weight(1f))
             Text("${if (s.gainDb > 0) "+" else ""}${s.gainDb.roundToInt()} dB", style = BzType.mono.copy(fontSize = 13.sp), color = Bz.Cream50)
         }
+        // arrastando: só em memória (e direto na captura); ao soltar, grava e avisa o serviço
+        val latest by rememberUpdatedState(s)
         Slider(
-            value = s.gainDb, onValueChange = { actions.updateSettings(s.copy(gainDb = (it * 2).roundToInt() / 2f)) },
+            value = s.gainDb, onValueChange = { actions.previewGain((it * 2).roundToInt() / 2f) },
+            onValueChangeFinished = { actions.updateSettings(latest) },
             valueRange = -12f..24f,
             colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Bz.Coral500, inactiveTrackColor = Bz.Border),
         )
@@ -727,14 +793,18 @@ private fun AudioCard(s: MicSettings, actions: Actions) {
 
 @Composable
 private fun Toggle(title: String, desc: String, value: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable { onChange(!value) }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    // a linha inteira é o interruptor (leitor de tela anuncia título + estado de uma vez)
+    Row(
+        Modifier.fillMaxWidth().toggleable(value = value, role = Role.Switch, onValueChange = onChange).padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Column(Modifier.weight(1f)) {
             Text(title, style = BzType.label, color = Bz.Cream50)
             Text(desc, style = BzType.bodySm.copy(fontSize = 12.sp, lineHeight = 17.sp), color = Bz.Stone300)
         }
         Spacer(Modifier.width(12.dp))
         Switch(
-            checked = value, onCheckedChange = onChange,
+            checked = value, onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White, checkedTrackColor = Bz.Coral600, checkedBorderColor = Bz.Coral600,
                 uncheckedThumbColor = Bz.Stone300, uncheckedTrackColor = Bz.Charcoal900, uncheckedBorderColor = Bz.Border,

@@ -95,6 +95,12 @@ class VideoEngine(
     /** A câmera foi tomada por outro app: volta sozinha assim que o Android avisar que ela está livre. */
     private var waitingAvailable = false
     private var failedAt = 0L
+    /**
+     * Número do último pedido de sessão. Recriar a sessão (ex.: a prévia aparece na tela logo que a
+     * transmissão começa) fecha a anterior, mas o onConfigured dela ainda chega: sem este número,
+     * ela era usada já fechada ("Session has been closed") e a câmera caía.
+     */
+    private var sessionReq = 0
     @Volatile var status = Status(Protocol.VIDEO_OFF, null, 0, 0, 0, 0, false, "")
         private set
 
@@ -218,8 +224,8 @@ class VideoEngine(
     }
 
     /**
-     * Abre a câmera primeiro e só então cria o codificador: com a câmera ocupada por outro app,
-     * as tentativas não ficam criando e destruindo codificadores à toa.
+     * Cria o codificador e depois abre a câmera. (Abrir a câmera antes e criar o codificador dentro
+     * do onOpened deixava a câmera ociosa por segundos em aparelhos lentos e a sessão fechava.)
      */
     private fun startPipeline() {
         teardown()
@@ -227,7 +233,7 @@ class VideoEngine(
         val c = camera ?: return
         val g = ++gen
         emit(Protocol.VIDEO_STARTING, "Abrindo ${c.label}…")
-        openCamera(c, g)
+        if (startEncoder(c)) openCamera(c, g)
     }
 
     /** Câmera aberta: cria o codificador. `false` = falhou (o erro já foi avisado). */
@@ -255,7 +261,7 @@ class VideoEngine(
                 override fun onOpened(d: CameraDevice) {
                     if (g != gen || released) { runCatching { d.close() }; return }
                     device = d
-                    if (startEncoder(c)) createSession()
+                    createSession()
                 }
 
                 override fun onDisconnected(d: CameraDevice) {
@@ -294,11 +300,12 @@ class VideoEngine(
         val e = encoder ?: return
         val c = camera ?: return
         val g = gen
+        val req = ++sessionReq
         val preview = if (previewBroken) null else previewSurfaceFor(c)
         val targets = listOfNotNull(e.surface, preview)
         val cb = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) {
-                if (g != gen || device !== d) { runCatching { s.close() }; return }
+                if (g != gen || device !== d || req != sessionReq) { runCatching { s.close() }; return }
                 session = s
                 sessionTargets = targets
                 if (preview == null) {
@@ -311,7 +318,7 @@ class VideoEngine(
             }
 
             override fun onConfigureFailed(s: CameraCaptureSession) {
-                if (g != gen) return
+                if (g != gen || req != sessionReq) return
                 if (preview != null) {
                     // alguns aparelhos não aguentam as duas saídas: o PC vem primeiro, sem prévia
                     Log.w("BezraMic", "sessão com prévia recusada, seguindo sem prévia")

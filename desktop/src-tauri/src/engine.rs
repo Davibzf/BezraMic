@@ -861,28 +861,38 @@ impl Engine {
 
     // ------------------------------------------------------------ saídas
 
+    /// Grava o `settings.json` com as preferências atuais. Nunca com a trava `inner`: gravar
+    /// espera o disco (fsync) e travaria a interface e o supervisor.
+    fn save_settings(&self) {
+        let _w = self.save_lock.lock();
+        // cópia feita já com a vez de gravar: a última gravação sempre leva o estado mais novo
+        let s = self.inner.lock().settings.clone();
+        s.save(&self.settings_path);
+    }
+
     fn apply_outputs(&self) {
         let mut g = self.inner.lock();
+        let mut save = false;
         if g.settings.output_device.is_none() {
             // primeira execução: escolhe o cabo virtual automaticamente
             if let Some(cable) = g.outputs.iter().find(|n| output::is_virtual_cable(n) && n.to_lowercase().contains("input")).or_else(|| g.outputs.iter().find(|n| output::is_virtual_cable(n))) {
                 g.settings.output_device = Some(cable.clone());
-                g.settings.save(&self.settings_path);
+                save = true;
             }
         }
         let main = g.settings.output_device.clone();
         let monitor = if g.settings.monitor_enabled { g.settings.monitor_device.clone().or_else(output::default_output_name) } else { None };
         drop(g);
+        if save {
+            self.save_settings();
+        }
         self.audio.set_main(main.map(|n| if n == LINUX_VIRTUAL_OUTPUT { linux_output_device() } else { n }));
         self.audio.set_monitor(monitor);
     }
 
     pub fn set_output(&self, name: Option<String>) {
-        {
-            let mut g = self.inner.lock();
-            g.settings.output_device = name.clone();
-            g.settings.save(&self.settings_path);
-        }
+        self.inner.lock().settings.output_device = name.clone();
+        self.save_settings();
         match name {
             Some(n) if n == LINUX_VIRTUAL_OUTPUT => self.audio.set_main(Some(linux_output_device())),
             Some(n) => self.audio.set_main(Some(n)),
@@ -898,41 +908,40 @@ impl Engine {
             if name.is_some() {
                 g.settings.monitor_device = name;
             }
-            g.settings.save(&self.settings_path);
             if enabled { g.settings.monitor_device.clone().or_else(output::default_output_name) } else { None }
         };
+        self.save_settings();
         self.audio.set_monitor(target);
         self.schedule_emit();
     }
 
-    pub fn set_gain(&self, db: f32) {
+    /// Ganho vale na hora; `persist` grava no disco (a interface só pede ao soltar o controle,
+    /// e não a cada passo do arrasto).
+    pub fn set_gain(&self, db: f32, persist: bool) {
         if !db.is_finite() {
             return;
         }
         let db = db.clamp(-24.0, 24.0);
         self.playout.set_gain_db(db);
-        let mut g = self.inner.lock();
-        g.settings.gain_db = db;
-        g.settings.save(&self.settings_path);
+        self.inner.lock().settings.gain_db = db;
+        if persist {
+            self.save_settings();
+        }
     }
 
     pub fn set_noise(&self, mode: String) {
         let m = NoiseMode::from_name(&mode);
         self.playout.set_noise(m);
-        let mut g = self.inner.lock();
-        g.settings.noise = m.name().into();
-        g.settings.save(&self.settings_path);
-        drop(g);
+        self.inner.lock().settings.noise = m.name().into();
+        self.save_settings();
         self.schedule_emit();
     }
 
     pub fn set_latency(&self, profile: String) {
         let name = latency_name(&profile);
         self.playout.set_profile(LatencyProfile::from_name(name));
-        let mut g = self.inner.lock();
-        g.settings.latency = name.into();
-        g.settings.save(&self.settings_path);
-        drop(g);
+        self.inner.lock().settings.latency = name.into();
+        self.save_settings();
         self.schedule_emit();
     }
 
@@ -949,8 +958,8 @@ impl Engine {
             "previewVisible" => s.preview_visible = value.as_bool().unwrap_or(true),
             _ => return Err(format!("preferência desconhecida: {key}")),
         }
-        g.settings.save(&self.settings_path);
         drop(g);
+        self.save_settings();
         self.schedule_emit();
         Ok(())
     }
@@ -972,6 +981,12 @@ impl Engine {
         if let Some(item) = self.tray_mute_item.lock().as_ref() {
             let _ = item.set_text(if muted { "Ativar microfone" } else { "Silenciar microfone" });
         }
+        self.schedule_emit();
+    }
+
+    /// lib.rs avisa se o atalho global de mudo não pôde ser registrado.
+    pub fn set_shortcut_ok(&self, ok: bool) {
+        self.shortcut_ok.store(ok, Relaxed);
         self.schedule_emit();
     }
 
@@ -1000,6 +1015,11 @@ impl Engine {
     }
 
     pub fn connect_usb(&self, serial: &str, pin: Option<String>) -> Result<(), String> {
+        self.connect_usb_as(serial, pin, true)
+    }
+
+    /// `user` = pedido pelo usuário (zera as esperas da conexão automática).
+    fn connect_usb_as(&self, serial: &str, pin: Option<String>, user: bool) -> Result<(), String> {
         // o serial vai como argumento para o adb: nada de opções ("-x") nem textos enormes
         if serial.is_empty() || serial.len() > 128 || serial.starts_with('-') || serial.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("Celular não encontrado no cabo. Reconecte o USB.".into());
@@ -1010,7 +1030,7 @@ impl Engine {
         };
         let video_tunnel = self.prepare_usb(serial)?;
         let device_id = self.inner.lock().settings.device_by_serial(serial).map(|d| d.id.clone());
-        self.start(Target { kind: TargetKind::Usb(serial.to_string()), pin, device_id, video_tunnel }, true);
+        self.start(Target { kind: TargetKind::Usb(serial.to_string()), pin, device_id, video_tunnel }, user);
         Ok(())
     }
 
@@ -1036,20 +1056,20 @@ impl Engine {
     }
 
     fn start(&self, target: Target, user: bool) {
-        let old = {
+        let (old, auto_retry) = {
             let mut g = self.inner.lock();
             if user {
                 g.attempts = 0;
                 g.flaps = 0;
                 g.last_reason = None;
                 g.auto_mode = true;
+                g.auto_fails = 0;
+                g.auto_next = None;
             }
             g.reconnect_at = None;
-            g.session.take()
+            (g.take_session(), !user && g.auto_fails > 0)
         };
-        if let Some((s, _)) = old {
-            s.stop();
-        }
+        stop_session(old);
         let (addr, transport) = match &target.kind {
             TargetKind::Wifi(a) => (*a, Transport::Udp),
             TargetKind::Usb(_) => (SocketAddr::from(([127, 0, 0, 1], TCP_PORT)), Transport::Tcp),
@@ -1068,7 +1088,11 @@ impl Engine {
             tx,
             MediaOptions {
                 events: Some(mtx),
-                video_addr: self.video_addr_override(addr),
+                // USB: vídeo só pelo túnel confirmado do adb (sem ele, 127.0.0.1:48652 pode ser outro programa)
+                video_addr: self.video_addr_override(addr).or_else(|| {
+                    (matches!(target.kind, TargetKind::Usb(_)) && target.video_tunnel)
+                        .then(bezra_mic_core::session::MediaOptions::usb_tunnel_video_addr)
+                }),
                 selection: Some(selection.clone()),
                 // o espelho é aplicado na prévia e na câmera virtual (dá para mudar sem reconectar)
                 video: VideoOptions { decode: true, mirror: MirrorMode::Never, apply_rotation: true },
@@ -1076,6 +1100,9 @@ impl Engine {
             },
         );
         let mut g = self.inner.lock();
+        // outra conexão pode ter começado ao mesmo tempo (dois cliques, conexão automática):
+        // a anterior é parada depois de soltar a trava, nunca destruída com ela presa
+        let prev = g.take_session();
         g.media_rx = Some(mrx);
         g.media = MediaInfo::default();
         g.applied = Some(selection);
@@ -1088,13 +1115,15 @@ impl Engine {
                 TargetKind::Usb(s) => format!("USB · {s}"),
             }),
             device_name: g.conn.device_name.clone().filter(|_| attempt > 0),
-            message: g.last_reason.clone().filter(|_| attempt > 0),
+            // nova tentativa automática: continua mostrando por que a anterior falhou
+            message: g.last_reason.clone().filter(|_| attempt > 0 || auto_retry),
             attempt,
             ..Default::default()
         };
         g.target = Some(target);
         g.session = Some((session, rx));
         drop(g);
+        stop_session(prev);
         self.schedule_emit();
     }
 
@@ -1110,11 +1139,9 @@ impl Engine {
             g.media_rx = None;
             g.applied = None;
             g.conn = ConnView { status: "idle".into(), ..Default::default() };
-            g.session.take()
+            g.take_session()
         };
-        if let Some((s, _)) = old {
-            s.stop();
-        }
+        stop_session(old);
         self.schedule_emit();
     }
 
@@ -1124,8 +1151,8 @@ impl Engine {
         if g.settings.last_device.as_deref() == Some(id) {
             g.settings.last_device = None;
         }
-        g.settings.save(&self.settings_path);
         drop(g);
+        self.save_settings();
         self.schedule_emit();
     }
 
@@ -1206,14 +1233,29 @@ impl Engine {
         if let Some(f) = self.vcam.lock().take() {
             f.stop();
         }
-        let old = self.inner.lock().session.take();
-        if let Some((s, _)) = old {
-            s.stop();
-        }
-        if let Some(adb) = self.adb.lock().as_ref() {
-            if let Some(TargetKind::Usb(serial)) = self.inner.lock().target.as_ref().map(|t| t.kind.clone()) {
+        let (old, serial) = {
+            let mut g = self.inner.lock();
+            g.auto_mode = false;
+            g.reconnect_at = None;
+            let serial = match g.target.take().map(|t| t.kind) {
+                Some(TargetKind::Usb(s)) => Some(s),
+                _ => None,
+            };
+            (g.take_session(), serial)
+        };
+        let usb = serial.and_then(|s| self.adb.lock().clone().map(|a| (a, s)));
+        // parar a sessão e desfazer os túneis do adb pode levar segundos (adb travado, celular
+        // sumido): faz em segundo plano e espera pouco, para o app fechar na hora
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new().name("bzmic-shutdown".into()).spawn(move || {
+            stop_session(old);
+            if let Some((adb, serial)) = usb {
                 adb.remove_media_forwards(&serial);
             }
+            let _ = tx.send(());
+        });
+        if spawned.is_ok() && rx.recv_timeout(Duration::from_millis(1500)).is_err() {
+            log::warn!("encerramento demorou; saindo sem esperar a limpeza");
         }
     }
 
@@ -1260,11 +1302,8 @@ impl Engine {
     }
 
     fn save_and_apply(&self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
-        {
-            let mut g = self.inner.lock();
-            f(&mut g.settings);
-            g.settings.save(&self.settings_path);
-        }
+        f(&mut self.inner.lock().settings);
+        self.save_settings();
         let r = self.apply_media();
         self.schedule_emit();
         r
@@ -1381,9 +1420,9 @@ impl Engine {
             if let Some(h) = height {
                 g.settings.vcam_height = h;
             }
-            g.settings.save(&self.settings_path);
             changed
         };
+        self.save_settings();
         let running = self.vcam.lock().is_some();
         if enabled && (!running || restart) {
             self.start_vcam();
@@ -1518,10 +1557,13 @@ impl Engine {
         }
     }
 
-    fn handle_media_event(&self, ev: MediaEvent) {
+    fn handle_media_event(&self, gen: u64, ev: MediaEvent) {
         let mut reapply = false;
         {
             let mut g = self.inner.lock();
+            if g.session_gen != gen {
+                return;
+            }
             let m = &mut g.media;
             match ev {
                 MediaEvent::Capabilities { cap_video } => m.cap_video = Some(cap_video),
@@ -1617,6 +1659,7 @@ impl Engine {
             close_to_tray: s.close_to_tray,
             theme: s.theme.clone(),
             shortcut: s.mute_shortcut.clone(),
+            shortcut_ok: self.shortcut_ok.load(Relaxed),
             outputs: g.outputs.clone(),
             output_device: s.output_device.clone(),
             output: audio.main.map(Into::into),
@@ -1703,14 +1746,25 @@ impl Engine {
 
     // ------------------------------------------------------------ supervisor
 
-    fn handle_event(&self, ev: SessionEvent) {
+    /// `gen`: geração da sessão que produziu o evento (eventos de sessões antigas são ignorados).
+    fn handle_event(&self, gen: u64, ev: SessionEvent) {
         let mut g = self.inner.lock();
+        if g.session_gen != gen {
+            log::debug!("evento de uma sessão antiga ignorado: {ev:?}");
+            return;
+        }
+        // a sessão encerrada é parada só depois de soltar a trava
+        let mut old: SessionSlot = None;
+        let mut save = false;
+        let mut apply = false;
         match ev {
             SessionEvent::Connecting => {}
             SessionEvent::Connected(mut info) => {
                 info.device_name = display_text(&info.device_name, NAME_MAX);
                 let target = g.target.clone();
                 g.attempts = 0;
+                g.auto_fails = 0;
+                g.auto_next = None;
                 g.connected_since = Some(Instant::now());
                 g.conn = ConnView {
                     status: "connected".into(),
@@ -1732,7 +1786,7 @@ impl Engine {
                     g.settings.last_transport = Some(if usb_serial.is_some() { "usb" } else { "wifi" }.into());
                     g.settings.upsert_device(SavedDevice { id: info.device_id.clone(), name: info.device_name.clone(), pin: t.pin.clone(), last_addr, usb_serial });
                     g.settings.last_device = Some(info.device_id.clone());
-                    g.settings.save(&self.settings_path);
+                    save = true;
                     if let Some(t) = g.target.as_mut() {
                         t.device_id = Some(info.device_id.clone());
                     }
@@ -1742,9 +1796,8 @@ impl Engine {
                     s.set_mute(muted);
                 }
                 g.connected_info = Some(info);
-                drop(g);
                 // conexão pelo IP digitado: só agora se sabe qual celular é (câmera preferida dele)
-                let _ = self.apply_media();
+                apply = true;
             }
             SessionEvent::PhoneState(p) => g.phone = Some(p),
             SessionEvent::PhoneNotice { level, text } => {
@@ -1758,19 +1811,35 @@ impl Engine {
             }
             SessionEvent::AuthFailed { reason, retry_after_ms } => {
                 let msg = fail_message(reason, retry_after_ms);
-                g.session = None;
+                old = g.take_session();
                 g.media = MediaInfo::default();
                 g.reconnect_at = None;
                 // PIN recusado: não apaga o aparelho salvo, porque essa resposta chega antes de o
                 // "celular" provar que conhece o PIN (um falso na rede poderia apagar os pareamentos).
-                // A conexão automática para; ao digitar o PIN novo, o salvo é substituído.
-                g.target = None;
+                // A conexão automática para; a interface pede o PIN novo, que substitui o salvo.
+                let target = g.target.take();
                 g.auto_mode = false;
-                g.conn = ConnView { status: "error".into(), message: Some(msg), ..Default::default() };
+                let (transport, retry_address) = match target.as_ref().map(|t| &t.kind) {
+                    Some(TargetKind::Wifi(a)) => (Some("wifi".to_string()), Some(a.to_string())),
+                    Some(TargetKind::Usb(s)) => (Some("usb".to_string()), Some(s.clone())),
+                    None => (None, None),
+                };
+                let device_id = target.and_then(|t| t.device_id);
+                let device_name = device_id.as_deref().and_then(|id| g.settings.device(id)).map(|d| d.name.clone()).or_else(|| g.conn.device_name.clone());
+                g.conn = ConnView {
+                    status: "error".into(),
+                    message: Some(msg),
+                    code: (reason == FailReason::BadPin).then(|| "bad_pin".into()),
+                    retry_address,
+                    transport,
+                    device_id,
+                    device_name,
+                    ..Default::default()
+                };
             }
             SessionEvent::Disconnected { reason, by_user, fatal } => {
                 let reason = display_text(&reason, MESSAGE_MAX);
-                g.session = None;
+                old = g.take_session();
                 g.phone = None;
                 g.media = MediaInfo::default();
                 let was_connected = g.connected_info.take().is_some();
@@ -1810,10 +1879,21 @@ impl Engine {
                         ..Default::default()
                     };
                 } else {
+                    // nunca conectou: a conexão automática espera cada vez mais antes de tentar de
+                    // novo (antes tentava a cada segundo e o erro sumia antes de dar para ler)
                     g.target = None;
+                    g.note_auto_fail();
                     g.conn = ConnView { status: "error".into(), message: Some(reason), ..Default::default() };
                 }
             }
+        }
+        drop(g);
+        stop_session(old);
+        if save {
+            self.save_settings();
+        }
+        if apply {
+            let _ = self.apply_media();
         }
     }
 
@@ -1857,7 +1937,8 @@ impl Engine {
     fn auto_connect(&self, check_usb: bool) {
         let (idle, auto, last, devices, last_transport) = {
             let g = self.inner.lock();
-            let idle = g.session.is_none() && g.reconnect_at.is_none() && matches!(g.conn.status.as_str(), "idle" | "error");
+            let waiting = g.auto_next.is_some_and(|t| Instant::now() < t);
+            let idle = !waiting && g.session.is_none() && g.reconnect_at.is_none() && matches!(g.conn.status.as_str(), "idle" | "error");
             (idle, g.auto_mode, g.settings.last_device.clone(), g.settings.devices.clone(), g.settings.last_transport.clone())
         };
         if !idle || !auto || devices.is_empty() {
@@ -1869,7 +1950,10 @@ impl Engine {
             for d in usb.devices.iter().filter(|d| d.state == "device") {
                 if let Some(saved) = devices.iter().find(|s| s.usb_serial.as_deref() == Some(&d.serial)) {
                     if prefer_usb || last.as_deref() == Some(&saved.id) {
-                        let _ = self.connect_usb(&d.serial, Some(saved.pin.clone()));
+                        if let Err(e) = self.connect_usb_as(&d.serial, Some(saved.pin.clone()), false) {
+                            log::info!("conexão automática pelo cabo falhou: {e}");
+                            self.inner.lock().note_auto_fail();
+                        }
                         return;
                     }
                 }
@@ -1895,27 +1979,20 @@ impl Engine {
             thread::sleep(Duration::from_millis(50));
             tick += 1;
 
-            // eventos da sessão atual
-            let events: Vec<SessionEvent> = {
+            // eventos da sessão atual, marcados com a geração dela: se outra conexão começar
+            // enquanto são tratados, os que sobraram da antiga não derrubam a nova
+            let (gen, events, media) = {
                 let g = self.inner.lock();
-                match &g.session {
-                    Some((_, rx)) => rx.try_iter().collect(),
-                    None => Vec::new(),
-                }
-            };
-            let media: Vec<MediaEvent> = {
-                let g = self.inner.lock();
-                match &g.media_rx {
-                    Some(rx) => rx.try_iter().collect(),
-                    None => Vec::new(),
-                }
+                let events: Vec<SessionEvent> = g.session.as_ref().map(|(_, rx)| rx.try_iter().collect()).unwrap_or_default();
+                let media: Vec<MediaEvent> = g.media_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+                (g.session_gen, events, media)
             };
             let changed = !events.is_empty() || !media.is_empty();
             for ev in events {
-                self.handle_event(ev);
+                self.handle_event(gen, ev);
             }
             for ev in media {
-                self.handle_media_event(ev);
+                self.handle_media_event(gen, ev);
             }
             self.try_reconnect();
 
@@ -2004,6 +2081,15 @@ mod tests {
         assert!(user_pin(Some("12".into())).is_err());
         assert!(user_pin(Some("1".repeat(40))).is_err());
         assert!(!valid_pin(""));
+    }
+
+    #[test]
+    fn auto_connect_backs_off() {
+        assert_eq!(auto_backoff(1), Duration::from_secs(2));
+        assert_eq!(auto_backoff(2), Duration::from_secs(4));
+        assert_eq!(auto_backoff(5), Duration::from_secs(32));
+        assert_eq!(auto_backoff(6), Duration::from_secs(60));
+        assert_eq!(auto_backoff(40), Duration::from_secs(60));
     }
 
     #[test]
