@@ -37,6 +37,10 @@ android {
                 keyAlias = secret("BEZRA_KEY_ALIAS")
                 keyPassword = secret("BEZRA_KEY_PASSWORD")
             } else {
+                // Build de release oficial (CI, job android-release): nunca cai para outra chave.
+                if (System.getenv("BEZRA_REQUIRE_RELEASE_SIGNING") == "true") {
+                    throw GradleException("Bezra Mic: BEZRA_REQUIRE_RELEASE_SIGNING=true mas o keystore oficial (BEZRA_KEYSTORE) não existe")
+                }
                 // não falha (builds locais/CI de PR), mas deixa claro: este APK não atualiza um release oficial
                 logger.warn("Bezra Mic: BEZRA_KEYSTORE ausente, release assinado com a chave de DEBUG")
                 val debug = getByName("debug")

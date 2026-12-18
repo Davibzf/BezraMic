@@ -4,6 +4,8 @@
 //! Segurança: só baixa por HTTPS dos endereços do GitHub (inclusive em cada redirecionamento),
 //! exige o SHA-256 informado pela API do GitHub, confere tamanho e hash ao baixar e confere o
 //! hash de novo logo antes de executar, com o arquivo travado contra escrita (Windows).
+//! Se o app foi compilado com `BEZRA_AUTHENTICODE_PUBLISHER` (CN do certificado de assinatura de
+//! código), exige também assinatura Authenticode válida desse editor antes de executar.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -20,6 +22,45 @@ const WINDOWS_ASSET: &str = "BezraMic-Windows-Setup.exe";
 /// Limite de sanidade para o instalador (o real tem poucas dezenas de MB).
 const MAX_ASSET_SIZE: u64 = 512 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+
+/// Editor (CN) exigido na assinatura Authenticode do instalador, definido na compilação pelo CI
+/// quando há certificado de assinatura de código. `None` (ou vazio) = sem exigência (até 1.3.2).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expected_publisher() -> Option<&'static str> {
+    option_env!("BEZRA_AUTHENTICODE_PUBLISHER").map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Confere o relatório `"<Status>|<Subject>"` de `Get-AuthenticodeSignature`: status `Valid` e
+/// o componente `CN=` do assinante exatamente igual ao editor esperado.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_signature_report(report: &str, publisher: &str) -> Result<(), String> {
+    let line = report.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
+    let (status, subject) = line.split_once('|').unwrap_or((line, ""));
+    if status.trim() != "Valid" {
+        return Err(format!("o instalador não tem assinatura digital válida ({}). Por segurança, não executei.", status.trim()));
+    }
+    let cn = subject.split(',').map(str::trim).find_map(|p| p.strip_prefix("CN=")).map(|c| c.trim_matches('"'));
+    if cn != Some(publisher) {
+        return Err("o instalador foi assinado por outro editor. Por segurança, não executei.".into());
+    }
+    Ok(())
+}
+
+/// Assinatura Authenticode pelo próprio Windows (WinVerifyTrust via `Get-AuthenticodeSignature`).
+#[cfg(windows)]
+fn verify_publisher(path: &Path, publisher: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // o caminho entra por variável de ambiente, nunca interpolado no script
+    let script = "$s = Get-AuthenticodeSignature -LiteralPath $env:BZ_INSTALLER; \"$($s.Status)|$($s.SignerCertificate.Subject)\"";
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .env("BZ_INSTALLER", path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("não consegui conferir a assinatura do instalador: {e}"))?;
+    check_signature_report(&String::from_utf8_lossy(&out.stdout), publisher)
+}
 
 /// Trava de tempo: deixa passar uma vez e recusa novas tentativas por `intervalo`.
 ///
@@ -290,6 +331,9 @@ pub fn launch_installer(path: &Path, sha256: &str) -> Result<(), String> {
     // o handle fica aberto até o processo começar: ninguém troca o arquivo entre a
     // conferência e a execução
     let _lock = open_verified(path, sha256)?;
+    if let Some(publisher) = expected_publisher() {
+        verify_publisher(path, publisher)?;
+    }
     std::process::Command::new(path)
         .args(["/P", "/R", "/UPDATE"])
         .spawn()
@@ -382,6 +426,21 @@ mod tests {
         let mut a = asset(Some(&format!("sha256:{hex}")));
         a.browser_download_url = "https://evil.com/x.exe".into();
         assert!(!a.installable());
+    }
+
+    #[test]
+    fn authenticode_report_requires_valid_and_exact_publisher() {
+        let ok = "Valid|CN=Bezratech Ltda, O=Bezratech Ltda, L=Cidade, C=BR";
+        assert!(check_signature_report(ok, "Bezratech Ltda").is_ok());
+        assert!(check_signature_report(&format!("aviso qualquer\r\n{ok}\r\n"), "Bezratech Ltda").is_ok());
+        assert!(check_signature_report("NotSigned|", "Bezratech Ltda").is_err());
+        assert!(check_signature_report("HashMismatch|CN=Bezratech Ltda", "Bezratech Ltda").is_err());
+        assert!(check_signature_report("UnknownError|CN=Bezratech Ltda", "Bezratech Ltda").is_err());
+        // outro editor, prefixo/sufixo parecido ou nome só em O=
+        assert!(check_signature_report("Valid|CN=Outra Empresa, O=Bezratech Ltda", "Bezratech Ltda").is_err());
+        assert!(check_signature_report("Valid|CN=Bezratech Ltda Falsa", "Bezratech Ltda").is_err());
+        assert!(check_signature_report("Valid|CN=Bezratech", "Bezratech Ltda").is_err());
+        assert!(check_signature_report("", "Bezratech Ltda").is_err());
     }
 
     #[test]
