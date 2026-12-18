@@ -983,7 +983,7 @@ impl Engine {
             build_selection(&g.settings, target.device_id.as_deref(), None)
         };
         let session = Session::start_with_media(
-            ConnectParams { addr, pin: target.pin.clone(), transport, client_name: self.pc_name.clone() },
+            ConnectParams { addr, pin: target.pin.clone(), transport, client_name: self.pc_name.clone(), security: Default::default() },
             self.playout.clone(),
             tx,
             MediaOptions {

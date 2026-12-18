@@ -175,7 +175,7 @@ pub fn run_video_probe(a: &ProbeArgs, log: &mut dyn FnMut(&str)) -> ProbeReport 
     let (tx, rx) = mpsc::channel();
     let (mtx, mrx) = mpsc::channel();
     let s = Session::start_with_media(
-        ConnectParams { addr: a.addr, pin: a.pin.clone(), transport: a.transport, client_name: "video_probe".into() },
+        ConnectParams { addr: a.addr, pin: a.pin.clone(), transport: a.transport, client_name: "video_probe".into(), security: Default::default() },
         playout.clone(),
         tx,
         MediaOptions { events: Some(mtx), video_addr: a.video_addr, video: VideoOptions { decode: a.decode, ..Default::default() }, ..Default::default() },

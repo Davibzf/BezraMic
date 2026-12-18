@@ -17,6 +17,7 @@ use crate::auth;
 use crate::clock::{self, ClockEstimate, ClockSync};
 use crate::playout::{Playout, StreamFormat};
 use crate::protocol::*;
+use crate::security::{self, Negotiated, NegotiationError, SecurityPolicy};
 pub use crate::video::{MediaEvent, VideoHub, VideoOptions};
 use crate::video::{KeyframeRequester, VideoChannelParams, VideoClient};
 
@@ -123,6 +124,8 @@ pub struct ConnectParams {
     pub pin: String,
     pub transport: Transport,
     pub client_name: String,
+    /// Política para conexões pela rede (padrão: compatível com o v1 em claro).
+    pub security: SecurityPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -531,8 +534,19 @@ fn run(
         Message::Hello(h) => h,
         _ => return Err(RunError::Other("Resposta inesperada: isso é um Bezra Mic?".into())),
     };
-    if hello.version != PROTO_VERSION {
-        return Err(RunError::Auth(FailReason::Version, 0));
+    // Versão do transporte e política contra rebaixamento, antes de qualquer prova do PIN.
+    match security::negotiate(p.security, hello.version, hello.flags, &p.addr, p.transport, security::LOCAL_SECURE_SUPPORTED) {
+        Ok(Negotiated::PlainV1) => {}
+        Ok(Negotiated::SecureV2) => {
+            // inalcançável enquanto LOCAL_SECURE_SUPPORTED = false
+            return Err(RunError::Fatal("Transporte protegido ainda não disponível nesta versão".into()));
+        }
+        Err(NegotiationError::UnsupportedVersion(_)) => return Err(RunError::Auth(FailReason::Version, 0)),
+        // recusa explícita: não reconecta sozinho em claro
+        Err(e) => {
+            log::warn!("conexão recusada pela política de segurança: {e}");
+            return Err(RunError::Fatal(e.to_string()));
+        }
     }
 
     // 2) AUTH
@@ -815,7 +829,7 @@ mod tests {
         let p = Arc::new(Playout::new(StreamFormat { sample_rate: 48000, frame_samples: 480 }, crate::playout::LatencyProfile::Ultra));
         let (tx, rx) = mpsc::channel();
         let t0 = Instant::now();
-        let s = Session::start(ConnectParams { addr, pin: "123456".into(), transport: Transport::Udp, client_name: "t".into() }, p, tx);
+        let s = Session::start(ConnectParams { addr, pin: "123456".into(), transport: Transport::Udp, client_name: "t".into(), security: Default::default() }, p, tx);
         thread::sleep(Duration::from_millis(500));
         s.stop();
         assert!(t0.elapsed() < Duration::from_secs(2), "stop demorou {:?}", t0.elapsed());
@@ -841,7 +855,7 @@ mod tests {
         let p = Arc::new(Playout::new(StreamFormat { sample_rate: 48000, frame_samples: 480 }, crate::playout::LatencyProfile::Ultra));
         let (tx, rx) = mpsc::channel();
         let t0 = Instant::now();
-        let _s = Session::start(ConnectParams { addr, pin: "123456".into(), transport: Transport::Udp, client_name: "t".into() }, p, tx);
+        let _s = Session::start(ConnectParams { addr, pin: "123456".into(), transport: Transport::Udp, client_name: "t".into(), security: Default::default() }, p, tx);
         loop {
             match rx.recv_timeout(Duration::from_secs(10)).expect("sessão deveria desistir") {
                 SessionEvent::Disconnected { by_user, .. } => {

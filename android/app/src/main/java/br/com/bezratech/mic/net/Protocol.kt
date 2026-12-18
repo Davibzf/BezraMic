@@ -52,6 +52,12 @@ object Protocol {
     const val VIDEO_PORT = 48652
     /** `HELLO.flags` bit0: o celular tem câmera e entende as mensagens de vídeo. */
     const val CAP_VIDEO = 1
+    /**
+     * Reservados para o transporte protegido v2 (ver docs/TRANSPORTE-CIFRADO.md e `security.rs` no PC).
+     * Este app ainda não os anuncia: só pode ligá-los quando implementar o v2 de verdade.
+     */
+    const val CAP_SECURE = 1 shl 1
+    const val REQUIRE_SECURE = 1 shl 2
     /** Resposta de descoberta: `flags` bit1. */
     const val DISCOVERY_BUSY = 1
     const val DISCOVERY_CAP_VIDEO = 2

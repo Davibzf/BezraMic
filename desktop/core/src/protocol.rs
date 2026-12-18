@@ -73,6 +73,11 @@ pub mod vmsg {
 pub mod hello_flags {
     /// O celular tem câmera e entende as mensagens de mídia (desde 1.3.0).
     pub const CAP_VIDEO: u16 = 1 << 0;
+    /// O celular implementa o transporte protegido v2 (cifrado; ver `security` e
+    /// `docs/TRANSPORTE-CIFRADO.md`). Reservado: nenhum app publicado anuncia ainda.
+    pub const CAP_SECURE: u16 = 1 << 1;
+    /// O celular só aceita o transporte protegido: um PC sem v2 deve recusar, nunca seguir em claro.
+    pub const REQUIRE_SECURE: u16 = 1 << 2;
 }
 
 /// Bits do `flags` da resposta de descoberta.

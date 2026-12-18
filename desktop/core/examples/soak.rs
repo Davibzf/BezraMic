@@ -20,7 +20,7 @@ fn main() {
 
     let p = Arc::new(Playout::new(StreamFormat { sample_rate: 48000, frame_samples: 480 }, LatencyProfile::Balanced));
     let (tx, rx) = mpsc::channel();
-    let s = Session::start(ConnectParams { addr, pin, transport, client_name: "soak".into() }, p.clone(), tx);
+    let s = Session::start(ConnectParams { addr, pin, transport, client_name: "soak".into(), security: Default::default() }, p.clone(), tx);
     let t0 = Instant::now();
     let mut out = vec![0f32; 480];
     let mut rendered = 0.0f64;

@@ -42,6 +42,17 @@ Quadro: `[u32 len][u8 tipo][payload]`, com `len = 1 + tamanho do payload`, máxi
 | 0x32 | NOTICE | cel → PC | `u8 nível (0 ok, 1 aviso, 2 erro)`, `str8 texto` — aviso que o PC mostra na tela e grava no log, sem desconectar (desde 1.0.2) |
 | 0x3F | BYE | ambos | `u8 motivo` (do celular: 0 normal, 1 parado pelo usuário, 2 falha no microfone: o PC não reconecta sozinho) |
 
+### Versão e modo protegido (desde a auditoria de 2026-12)
+
+* `HELLO.versão` continua **1** no fio (lados antigos exigem exatamente 1). Valores diferentes ⇒ `FailReason::Version`.
+* `HELLO.flags` bit1 = `CAP_SECURE` (o celular implementa o transporte protegido v2) e bit2 = `REQUIRE_SECURE` (o
+  celular só aceita o v2). **Reservados:** nenhum app publicado os anuncia ainda; lados antigos os ignoram.
+* Regras do PC (`desktop/core/src/security.rs`): os dois com v2 ⇒ v2; celular com `REQUIRE_SECURE` e PC sem v2 ⇒
+  recusa; política "modo protegido" ⇒ recusa celular sem v2 pela rede (Wi-Fi, ancoragem), sem cair para texto claro e
+  sem reconectar sozinho. O cabo USB (TCP em `127.0.0.1` via ADB) nunca é bloqueado. A recusa acontece antes do AUTH
+  (não gasta tentativa de PIN).
+* Desenho do v2 (TLS 1.3 com chaves fixadas no pareamento e AEAD no áudio UDP): [`TRANSPORTE-CIFRADO.md`](TRANSPORTE-CIFRADO.md).
+
 ### Autenticação (PIN de 6 dígitos)
 
 O PIN nunca trafega. Cada lado prova que o conhece:
@@ -80,6 +91,9 @@ Corpo de áudio: `u32 seq`, `u8 flags`, `[960] quadro` (se não `SILENT`), `[960
 
 * Consulta (PC → broadcast:48651): `"BZD?" ‖ u16 versão`
 * Resposta (cel → origem): `"BZD!" ‖ u16 versão ‖ u16 porta_tcp ‖ u8 flags (bit0 = ocupado) ‖ [8] device_id ‖ str8 nome`
+* `nome` (e o `nome` do HELLO, também enviado antes do PIN) é, por padrão desde a auditoria de 2026-12,
+  `"Bezra Mic · abcd"` (4 primeiros dígitos hex do `device_id`). O nome real do aparelho só vai se o usuário ligar
+  "Mostrar o nome deste celular na rede" no app.
 
 ## Receptor (PC)
 

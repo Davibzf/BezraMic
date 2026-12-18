@@ -20,7 +20,7 @@ fn main() {
 
     let p = Arc::new(Playout::new(StreamFormat { sample_rate: 48000, frame_samples: 480 }, LatencyProfile::Balanced));
     let (tx, rx) = mpsc::channel();
-    let s = Session::start(ConnectParams { addr, pin, transport, client_name: "probe".into() }, p.clone(), tx);
+    let s = Session::start(ConnectParams { addr, pin, transport, client_name: "probe".into(), security: Default::default() }, p.clone(), tx);
     let deadline = Instant::now() + Duration::from_secs(5);
     let info = loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {

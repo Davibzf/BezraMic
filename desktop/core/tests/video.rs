@@ -33,7 +33,7 @@ fn connect(cfg: SimConfig, transport: Transport, selection: Option<MediaSelectio
     let (tx, ev) = mpsc::channel();
     let (mtx, media) = mpsc::channel();
     let s = Session::start_with_media(
-        ConnectParams { addr: phone.addr, pin: "123456".into(), transport, client_name: "teste".into() },
+        ConnectParams { addr: phone.addr, pin: "123456".into(), transport, client_name: "teste".into(), security: Default::default() },
         playout.clone(),
         tx,
         MediaOptions { events: Some(mtx), video_addr: Some(phone.video_addr), selection, ..Default::default() },
@@ -296,7 +296,7 @@ fn hub_survives_sessions() {
     for round in 0..2 {
         let (tx, ev) = mpsc::channel();
         let s = Session::start_with_media(
-            ConnectParams { addr: phone.addr, pin: "123456".into(), transport: Transport::Tcp, client_name: "t".into() },
+            ConnectParams { addr: phone.addr, pin: "123456".into(), transport: Transport::Tcp, client_name: "t".into(), security: Default::default() },
             playout(),
             tx,
             MediaOptions { video_addr: Some(phone.video_addr), selection: Some(sel("0", 320, 240, true)), hub: Some(hub.clone()), ..Default::default() },

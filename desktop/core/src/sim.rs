@@ -33,6 +33,10 @@ pub struct SimConfig {
     pub cameras: Vec<CameraInfo>,
     /// Rotação informada no `VIDEO_CONFIG` (celular em pé com câmera traseira: 90).
     pub rotation: u16,
+    /// `versão` enviada no HELLO (o app real manda [`PROTO_VERSION`]).
+    pub hello_version: u16,
+    /// Bits extras de `HELLO.flags` (ex.: `CAP_SECURE`, `REQUIRE_SECURE`).
+    pub extra_hello_flags: u16,
 }
 
 /// Câmeras do simulador: traseira (com lanterna) e frontal.
@@ -71,6 +75,8 @@ impl Default for SimConfig {
             video_port: 0,
             cameras: default_cameras(),
             rotation: 0,
+            hello_version: PROTO_VERSION,
+            extra_hello_flags: 0,
         }
     }
 }
@@ -310,8 +316,8 @@ fn serve(mut tcp: TcpStream, udp: &UdpSocket, ctx: &ServeCtx<'_>) -> Result<(), 
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
     let nonce_s = auth::random_nonce();
-    let flags = if cfg.video { hello_flags::CAP_VIDEO } else { 0 };
-    write_msg(&mut tcp, &Message::Hello(Hello { version: PROTO_VERSION, flags, device_id: ctx.device_id, nonce: nonce_s, name: cfg.name.clone() }))?;
+    let flags = if cfg.video { hello_flags::CAP_VIDEO } else { 0 } | cfg.extra_hello_flags;
+    write_msg(&mut tcp, &Message::Hello(Hello { version: cfg.hello_version, flags, device_id: ctx.device_id, nonce: nonce_s, name: cfg.name.clone() }))?;
     let mut buf = Vec::new();
     let a = match Message::decode(read_frame(&mut tcp, &mut buf)?)? {
         Message::Auth(a) => a,
