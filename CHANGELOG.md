@@ -10,6 +10,12 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+### Segurança
+- Aviso claro, no PC e no celular, antes de conectar pela rede: pelo Wi-Fi o áudio e o vídeo não são cifrados. O cabo USB não muda.
+- O celular aparece na rede como “Bezra Mic · abcd” em vez do nome do aparelho. Nova opção *Mostrar o nome deste celular na rede* (desligada por padrão).
+- PC: negociação da versão do transporte com recusa de rebaixamento. No modo protegido (ainda interno, sem opção na tela) uma sessão sem criptografia pela rede é recusada em vez de aceita em silêncio; o cabo USB continua liberado. Desenho do transporte cifrado em `docs/TRANSPORTE-CIFRADO.md` (ainda não implementado).
+- Publicação: só uma tag `vX.Y.Z` de um commit de `main` publica, pelo ambiente protegido `release`. O APK oficial exige o keystore oficial e tem a impressão digital do certificado conferida; não há mais assinatura com chave temporária. ADB embutido fixado por versão e SHA-256. Etapa de assinatura Authenticode pronta para quando houver certificado, e o atualizador do PC pode exigir o editor do instalador.
+
 ## [1.3.2] - 2026-12-08
 
 ### Corrigido

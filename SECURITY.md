@@ -45,17 +45,29 @@ O Bezra Mic foi feito para uso em **redes de confiança** (casa, escritório) ou
   `SHA256SUMS.txt` para conferir os downloads à mão (`sha256sum -c SHA256SUMS.txt`).
 * **Microfone virtual no Windows:** o VB-CABLE é baixado do site oficial da VB-Audio e a assinatura digital do
   driver é conferida antes da instalação.
-* **Build:** os instaladores são gerados pelo GitHub Actions a partir do código público, com ações fixadas por SHA
-  e token de escrita só no passo que publica a Release.
+* **Build e publicação:** os instaladores são gerados pelo GitHub Actions a partir do código público, com ações
+  fixadas por SHA e token de escrita só no job que publica a Release. Só uma tag `vX.Y.Z` de um commit de `main`
+  publica, pelo ambiente protegido `release`; o APK oficial precisa estar assinado com o certificado oficial
+  (impressão digital conferida) — sem ele o release falha, nunca usa chave temporária. O ADB embutido é fixado por
+  versão e SHA-256. Veja [`docs/RELEASE.md`](docs/RELEASE.md).
+* **Rebaixamento de protocolo:** o PC negocia a versão do transporte; no modo protegido (e com celulares que exigem
+  conexão protegida) uma sessão sem criptografia pela rede é recusada, nunca aceita em silêncio. O cabo USB não é
+  afetado.
+* **Descoberta:** por padrão o celular se anuncia como “Bezra Mic · abcd”, sem o nome do aparelho.
 
 ### Limites conhecidos (não são falhas)
 
 * **O áudio e o vídeo não são cifrados.** Na rede Wi-Fi, quem estiver na mesma rede pode capturar os pacotes e
-  ouvir ou ver a transmissão. Use redes de confiança ou o cabo USB; evite Wi-Fi público.
+  ouvir ou ver a transmissão. Use redes de confiança ou o cabo USB; evite Wi-Fi público. Os dois apps avisam isso
+  antes de conectar pela rede. O transporte cifrado (TLS 1.3 com chaves fixadas no pareamento) está desenhado em
+  [`docs/TRANSPORTE-CIFRADO.md`](docs/TRANSPORTE-CIFRADO.md), mas **ainda não implementado**; até lá o modo protegido
+  do PC só consegue recusar conexões pela rede, não cifrá-las.
 * **PIN contra ataque offline:** quem gravar o handshake na mesma rede pode testar os 10⁶ PINs possíveis offline.
   O PIN impede conexões não autorizadas, mas não substitui uma rede segura.
-* **Descoberta na rede:** o celular responde ao broadcast de descoberta com o nome do aparelho, visível para a rede local.
-* **Instaladores sem certificado pago:** o Windows (SmartScreen) e o Android (Play Protect) mostram avisos. Baixe só
+* **Descoberta na rede:** a descoberta e o HELLO não são autenticados e revelam à rede local que há um Bezra Mic
+  ativo (e o nome do aparelho, se o usuário ligar essa opção). O nome do PC vai no AUTH ao celular contatado.
+* **Instaladores sem certificado pago:** enquanto não houver certificado Authenticode cadastrado, o Windows
+  (SmartScreen) e o Android (Play Protect) mostram avisos (o workflow já está pronto para assinar). Baixe só
   da página oficial [bezramic.vercel.app](https://bezramic.vercel.app) ou das Releases do GitHub e, se quiser,
   confira o `SHA256SUMS.txt`.
 * **Depuração USB:** a conexão por cabo usa o ADB, que exige a *Depuração USB* ligada. Desligue-a quando não estiver usando.

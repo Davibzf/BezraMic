@@ -161,10 +161,11 @@ Os dois apps se atualizam sozinhos a partir da última Release do GitHub:
   instalado, e pede ao Android para instalar por cima (o usuário só confirma; na primeira vez o Android pede para
   permitir instalações pelo Bezra Mic).
 
-Para o APK ter sempre a mesma assinatura, cadastre o secret **`BEZRA_KEYSTORE_B64`** (o keystore em base64) em
-*Settings → Secrets and variables → Actions*. Senhas padrão `android` e alias `bezramic`; se o seu keystore usar
-outros, cadastre também `BEZRA_KEYSTORE_PASSWORD`, `BEZRA_KEY_ALIAS` e `BEZRA_KEY_PASSWORD`. Sem o secret, cada build
-usa uma chave temporária e a atualização no celular exige reinstalar.
+O APK oficial é sempre assinado com o mesmo keystore: cadastre **`BEZRA_KEYSTORE_B64`** (o keystore em base64) e,
+se precisar, `BEZRA_KEYSTORE_PASSWORD`, `BEZRA_KEY_ALIAS` e `BEZRA_KEY_PASSWORD` como secrets do ambiente protegido
+**`release`**, e a impressão digital do certificado na variável `BEZRA_APK_CERT_SHA256`. Sem isso o release **falha**
+(não existe mais chave temporária); os builds de teste usam a chave de debug e nunca são publicados. Passo a passo,
+assinatura Authenticode do Windows e validação da atualização em [`docs/RELEASE.md`](docs/RELEASE.md).
 
 ## Recursos
 
@@ -182,14 +183,22 @@ bloqueio contra força bruta do PIN.
 ## Segurança
 
 O PIN nunca trafega: os dois lados se autenticam por desafio-resposta HMAC-SHA256 e o PC recusa um
-“celular” que não comprove o PIN. Após 5 PINs errados o celular bloqueia por 30 s. O áudio **não é cifrado**:
-use em redes de confiança ou pelo cabo. O canal de vídeo (TCP 48652) é autenticado com o mesmo PIN e as tentativas
-erradas contam para o mesmo bloqueio; como o áudio, o vídeo também **não é cifrado** na rede local. Detalhes em [`docs/PROTOCOL.md`](docs/PROTOCOL.md); modelo de ameaças e
+“celular” que não comprove o PIN. Após 5 PINs errados o celular bloqueia por 30 s. O canal de vídeo (TCP 48652) é
+autenticado com o mesmo PIN e as tentativas erradas contam para o mesmo bloqueio.
+
+> **Pelo Wi-Fi, o áudio e o vídeo não são cifrados.** O pareamento autentica os aparelhos, mas quem estiver na mesma
+> rede pode captar a transmissão, e quem gravar o pareamento pode testar os PINs offline. Use redes de confiança
+> (casa, escritório) ou o **cabo USB**; evite Wi-Fi público. Os dois apps mostram esse aviso antes de conectar pela rede.
+
+Por padrão o celular aparece na rede como “Bezra Mic · abcd” em vez do nome do aparelho (opção *Mostrar o nome deste
+celular na rede* no app). O transporte cifrado está desenhado em [`docs/TRANSPORTE-CIFRADO.md`](docs/TRANSPORTE-CIFRADO.md);
+o PC já negocia a versão do protocolo e, no modo protegido, recusa uma sessão sem criptografia em vez de rebaixar. Detalhes em [`docs/PROTOCOL.md`](docs/PROTOCOL.md); modelo de ameaças e
 como relatar falhas em [`SECURITY.md`](SECURITY.md) (não abra issue pública para falhas de segurança).
 
 ## Instaladores
 
-O GitHub Actions (`.github/workflows/build.yml`) gera tudo a cada push:
+O GitHub Actions (`.github/workflows/build.yml`) gera builds de teste a cada push e PR, e os arquivos oficiais
+só a partir de uma tag `vX.Y.Z`:
 
 | Arquivo | Para |
 |---|---|
@@ -199,18 +208,23 @@ O GitHub Actions (`.github/workflows/build.yml`) gera tudo a cada push:
 | `BezraMic-macOS.dmg` | macOS (beta, universal) |
 | `SHA256SUMS.txt` | somas SHA-256 de todos os arquivos (`sha256sum -c SHA256SUMS.txt`) |
 
-Quando a versão em `desktop/src-tauri/tauri.conf.json` ainda não tem Release, o envio para `main` publica uma
-(`v<versão>`) com esses nomes fixos. Para lançar uma nova:
+O envio para `main` **não publica** mais. Para lançar uma versão:
 
-1. suba a versão em `tauri.conf.json` (e `versionName`/`versionCode` no Android);
+1. suba a versão em `tauri.conf.json`, `desktop/Cargo.toml` e `versionName`/`versionCode` no Android;
 2. em [`CHANGELOG.md`](CHANGELOG.md), troque `[Não lançado]` por `[X.Y.Z] - AAAA-MM-DD`: essa seção vira as notas da Release;
-3. envie para `main`.
+3. faça o merge em `main` e envie a tag `vX.Y.Z` desse commit;
+4. aprove o ambiente protegido `release` no GitHub.
+
+O release confere que a tag casa com as versões e que o commit está em `main`, exige a assinatura oficial do APK
+(e a Authenticode no Windows, quando configurada) e só usa os artefatos dos jobs de release. Detalhes em
+[`docs/RELEASE.md`](docs/RELEASE.md).
 
 A Release só fica pública depois que todos os arquivos foram enviados. O site aponta para
 `releases/latest/download/<arquivo>`, então cada nova versão já aparece nele sem mudar nada.
 
 O workflow segue boas práticas de cadeia de suprimentos: ações fixadas por SHA (atualizadas pelo Dependabot),
-token só de leitura exceto no job de publicação, checkout sem credenciais e o keystore apagado após o build.
+token só de leitura exceto no job de publicação, checkout sem credenciais, secrets de assinatura só no ambiente
+protegido `release`, keystore apagado após o build e ADB embutido fixado por versão e SHA-256.
 
 ## Site
 
