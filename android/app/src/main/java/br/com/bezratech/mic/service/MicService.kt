@@ -32,6 +32,7 @@ import br.com.bezratech.mic.net.MicServer
 import br.com.bezratech.mic.net.Protocol
 import br.com.bezratech.mic.state.MicSettings
 import br.com.bezratech.mic.state.MicState
+import br.com.bezratech.mic.state.networkName
 import br.com.bezratech.mic.state.NetAddress
 import br.com.bezratech.mic.state.Phase
 import br.com.bezratech.mic.state.VideoUi
@@ -101,9 +102,11 @@ class MicService : Service(), MicServer.Listener {
             video = runCatching { VideoController(this) { v -> videoChanged(v) } }
                 .onFailure { Log.e("BezraMic", "câmera indisponível", it) }.getOrNull()
         }
+        val devId = MicState.deviceId(this)
         val s = MicServer(
-            deviceId = MicState.deviceId(this),
-            name = { MicState.settings.value?.deviceName ?: "Android" },
+            deviceId = devId,
+            // nome genérico por padrão: a descoberta e o HELLO saem antes do PIN, para toda a rede
+            name = { networkName(MicState.settings.value, devId) },
             pin = { MicState.ui.value.pin },
             redundancy = { MicState.settings.value?.redundancy ?: true },
             listener = this,

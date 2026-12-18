@@ -67,7 +67,7 @@ async function connectWifi(address, pin, deviceId, label) {
   try {
     await api.invoke("connect_wifi", { address, pin: pin || null, deviceId: deviceId || null });
   } catch (e) {
-    if (errText(e) === "PIN_REQUIRED") askPin(label || address, (p) => connectWifi(address, p, deviceId, label));
+    if (errText(e) === "PIN_REQUIRED") askPin(label || address, (p) => connectWifi(address, p, deviceId, label), true);
     else toast(errText(e), "err");
   }
 }
@@ -82,9 +82,11 @@ async function connectUsb(serial, pin, label) {
 
 /* ------------------------------------------------------------------ PIN */
 let pinCb = null;
-function askPin(label, cb) {
+function askPin(label, cb, lan = false) {
   pinCb = cb;
   $("#pin-desc").textContent = `PIN que aparece no Bezra Mic de “${label}”. Só é pedido na primeira vez.`;
+  // aviso antes do primeiro pareamento pela rede: a mídia não é cifrada no Wi-Fi (não vale para o cabo)
+  $("#pin-lan-warning").classList.toggle("hidden", !lan);
   const boxes = $$("#pin-boxes input");
   boxes.forEach((b) => (b.value = ""));
   $("#pin-modal").classList.remove("hidden");

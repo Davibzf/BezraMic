@@ -568,6 +568,7 @@ private fun ConnectCard(ui: UiState, actions: Actions) {
                 "Toque no botão acima para ativar o microfone.",
                 "No PC, o celular aparece sozinho: clique em Conectar e digite o PIN.",
             )
+            LanNotice()
             return@BzCard
         }
         Text(
@@ -610,7 +611,19 @@ private fun ConnectCard(ui: UiState, actions: Actions) {
             }
         }
         Text("O PIN só é pedido na primeira vez. Gerar um novo desconecta os PCs pareados.", style = BzType.bodySm.copy(fontSize = 12.sp), color = Bz.Stone400)
+        LanNotice()
     }
+}
+
+/** Aviso exibido antes de qualquer captura pela rede: a mídia não é cifrada no Wi-Fi (o cabo USB não é afetado). */
+@Composable
+private fun LanNotice() {
+    Text(
+        "Pelo Wi-Fi o áudio e o vídeo vão sem criptografia: quem estiver na mesma rede pode captá-los. " +
+            "Use redes de confiança ou o cabo USB; evite Wi-Fi público.",
+        style = BzType.bodySm.copy(fontSize = 12.sp, lineHeight = 17.sp),
+        color = Bz.Warning,
+    )
 }
 
 @Composable
@@ -704,6 +717,11 @@ private fun AudioCard(s: MicSettings, actions: Actions) {
         Toggle("Ganho automático", "Nivela voz baixa e alta automaticamente.", s.autoGain) { actions.updateSettings(s.copy(autoGain = it)) }
         Toggle("Anti-perda no Wi-Fi", "Envia cada trecho duas vezes: zero cortes em redes instáveis (usa ~1,5 Mb/s).", s.redundancy) { actions.updateSettings(s.copy(redundancy = it)) }
         Toggle("Manter tela ligada", "Útil em lives longas com o celular no suporte.", s.keepScreenOn) { actions.updateSettings(s.copy(keepScreenOn = it)) }
+        Toggle(
+            "Mostrar o nome deste celular na rede",
+            "Desligado, ele aparece no PC como “Bezra Mic” e um código curto. Ligado, qualquer aparelho da mesma rede vê o nome abaixo.",
+            s.showNameOnNetwork,
+        ) { actions.updateSettings(s.copy(showNameOnNetwork = it)) }
 
         var name by remember(s.deviceName) { mutableStateOf(s.deviceName) }
         OutlinedTextField(

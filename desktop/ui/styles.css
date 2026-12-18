@@ -248,6 +248,7 @@ input[type="range"]::-webkit-slider-thumb {
 .badge.coral { color: var(--accent-text); background: rgba(204,120,92,.12); }
 
 .hint { font-size: 12.5px; color: var(--muted); margin-top: 10px; line-height: 1.55; }
+.lan-warning { border-left: 3px solid var(--warning); padding-left: 10px; }
 .muted { color: var(--muted); }
 
 /* ---------------------------------------------------------------- conexão */

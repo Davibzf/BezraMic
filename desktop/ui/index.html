@@ -70,6 +70,7 @@
             </label>
             <button class="btn primary" type="submit" id="manual-go">Conectar<svg><use href="#i-arrow"/></svg></button>
           </form>
+          <p class="hint lan-warning" id="lan-warning"><strong>Atenção:</strong> pelo Wi-Fi o áudio e o vídeo vão <strong>sem criptografia</strong>. O PIN impede conexões não autorizadas, mas quem estiver na mesma rede pode captar a transmissão. Use redes de confiança (casa, escritório) ou o <strong>Cabo USB</strong>; evite Wi-Fi público.</p>
         </div>
 
         <!-- USB -->
@@ -315,6 +316,7 @@
       <span class="eyebrow index">Pareamento</span>
       <h2 id="pin-title">Digite o PIN do celular</h2>
       <p class="muted" id="pin-desc">Ele aparece na tela do Bezra Mic no celular. Só é pedido na primeira vez.</p>
+      <p class="hint lan-warning hidden" id="pin-lan-warning">Pelo Wi-Fi o áudio e o vídeo não são cifrados: quem estiver na mesma rede pode captá-los. Para conversas sensíveis, use o Cabo USB.</p>
       <div class="pin-boxes" id="pin-boxes">
         <input maxlength="1" inputmode="numeric" /><input maxlength="1" inputmode="numeric" /><input maxlength="1" inputmode="numeric" />
         <span class="pin-gap"></span>

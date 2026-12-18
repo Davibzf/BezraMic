@@ -29,7 +29,20 @@ data class MicSettings(
     val gainDb: Float = 0f,
     val redundancy: Boolean = true,
     val keepScreenOn: Boolean = false,
+    /**
+     * Mostrar o nome real deste celular na rede. A descoberta e o HELLO não são autenticados:
+     * qualquer aparelho da rede local vê esse nome. Desligado (padrão desde 1.3.3), o celular
+     * aparece como "Bezra Mic · abcd" (4 primeiros dígitos do id aleatório do app).
+     */
+    val showNameOnNetwork: Boolean = false,
 )
+
+/** Nome divulgado na descoberta e no HELLO (antes do PIN, visível para a rede local). */
+fun networkName(s: MicSettings?, deviceId: ByteArray): String {
+    if (s != null && s.showNameOnNetwork) return s.deviceName
+    val tag = deviceId.take(2).joinToString("") { "%02x".format(it) }
+    return "Bezra Mic · $tag"
+}
 
 data class NetAddress(val label: String, val address: String)
 
@@ -108,6 +121,7 @@ object MicState {
             gainDb = p.getFloat("gain", 0f),
             redundancy = p.getBoolean("redundancy", true),
             keepScreenOn = p.getBoolean("keep_screen", false),
+            showNameOnNetwork = p.getBoolean("show_name_on_network", false),
         )
         _ui.update { it.copy(pin = p.getString("pin", "000000")!!) }
     }
@@ -122,6 +136,7 @@ object MicState {
             .putFloat("gain", s.gainDb)
             .putBoolean("redundancy", s.redundancy)
             .putBoolean("keep_screen", s.keepScreenOn)
+            .putBoolean("show_name_on_network", s.showNameOnNetwork)
             .apply()
     }
 
