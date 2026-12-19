@@ -1,28 +1,45 @@
-//! Tratamento de voz no PC: filtro de graves + redução de ruído por rede neural (RNNoise,
-//! via `nnnoiseless`) + portão de ruído guiado pela detecção de voz.
+//! Tratamento de voz no PC: redução de ruído por rede neural com limite de atenuação.
 //!
-//! Roda quadro a quadro (480 amostras a 48 kHz, o mesmo tamanho de quadro do protocolo),
-//! dentro do motor de reprodução, depois do jitter buffer: o celular continua mandando o
-//! áudio original e todo o processamento pesado fica no PC.
+//! Motor principal: **DeepFilterNet3** (via `dfn3_rs`, modelo embutido, MIT/Apache-2.0), que
+//! remove ventilador, ar-condicionado, rua, teclado e chiado com a voz bem mais natural que o
+//! RNNoise. Em CPUs sem AVX2/FMA/F16C (ARM, x86 antigos) o DeepFilterNet3 cai num caminho
+//! escalar lento demais para tempo real, então o motor reserva é o RNNoise (`nnnoiseless`).
 //!
-//! O RNNoise só existe a 48 kHz: com outra taxa (ou quadro que não seja múltiplo de 480)
-//! fica só o filtro de graves, na taxa real, e [`Voice::active`] informa `false`.
+//! Princípios (medidos no banco de testes `examples/noise_bench.rs`):
+//! - **nunca corta a voz**: não há portão de ruído; cada modo só define o quanto o ruído pode
+//!   cair (limite de atenuação), e a voz passa inteira, com começo e fim das palavras;
+//! - o DeepFilterNet3 sempre aplica o filtro profundo: o padrão do DeepFilterNet pula essa etapa
+//!   quando o SNR local passa de 20 dB, e essa troca de etapa estraga a voz alta (no banco de
+//!   testes o STOI da fala forte caía de 0,99 para 0,79 com ruído a 20 dB);
+//! - nenhum quadro é zerado por "parecer só ruído" (o limite garante o piso).
+//!
+//! Roda quadro a quadro (480 amostras a 48 kHz, o mesmo quadro do protocolo), dentro do motor
+//! de reprodução, depois do jitter buffer: o celular manda o áudio original e todo o
+//! processamento pesado fica no PC. Atraso: 30 ms (DeepFilterNet3) ou 10 ms (RNNoise); o modo
+//! desligado é cópia exata, sem atraso.
+//!
+//! Os modelos só existem a 48 kHz: com outra taxa (ou quadro que não seja múltiplo de 480) fica
+//! só o filtro de graves, na taxa real, e [`Voice::active`] informa `false`.
 
+use std::time::Duration;
+
+use dfn3_rs::Denoiser;
 use nnnoiseless::DenoiseState;
 
-/// Quadro do RNNoise: 10 ms a 48 kHz, igual ao quadro do protocolo.
+/// Quadro dos modelos: 10 ms a 48 kHz, igual ao quadro do protocolo.
 pub const FRAME: usize = DenoiseState::FRAME_SIZE;
+const _: () = assert!(dfn3_rs::FRAME_SIZE == FRAME);
 
 /// Nível de redução de ruído escolhido pelo usuário.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoiseMode {
     /// Áudio original do celular.
     Off,
-    /// Tira o ruído de fundo mas preserva um pouco do ambiente (mais natural).
+    /// Leve: o ruído cai ~12 dB e o ambiente continua presente (mais natural).
     Soft,
-    /// Redução por IA completa (padrão).
+    /// Normal (padrão): o ruído cai ~24 dB, a voz fica intacta.
     Normal,
-    /// Redução completa + silencia entre as falas (teclado, ventilador, rua).
+    /// Forte: o ruído cai ~40 dB (quase silêncio entre as falas), sem portão.
     Strong,
 }
 
@@ -43,9 +60,74 @@ impl NoiseMode {
             Self::Strong => "strong",
         }
     }
+
+    /// Quanto o ruído pode cair, em dB, em cada motor.
+    fn limit_db(self, engine: Engine) -> f32 {
+        match (engine, self) {
+            (_, Self::Off) => 0.0,
+            (Engine::DeepFilter, Self::Soft) => 12.0,
+            (Engine::DeepFilter, Self::Normal) => 24.0,
+            (Engine::DeepFilter, Self::Strong) => 40.0,
+            (Engine::RNNoise, Self::Soft) => 12.0,
+            (Engine::RNNoise, Self::Normal) => 20.0,
+            (Engine::RNNoise, Self::Strong) => 30.0,
+        }
+    }
+}
+
+/// Rede neural que faz a redução de ruído.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    /// DeepFilterNet3 (padrão em CPUs com AVX2).
+    DeepFilter,
+    /// RNNoise (reserva leve para CPUs sem AVX2).
+    RNNoise,
+}
+
+impl Engine {
+    /// O melhor motor que roda em tempo real nesta CPU.
+    pub fn preferred() -> Self {
+        if deep_filter_fast() {
+            Self::DeepFilter
+        } else {
+            Self::RNNoise
+        }
+    }
+
+    /// Nome para a interface.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DeepFilter => "DeepFilterNet",
+            Self::RNNoise => "RNNoise",
+        }
+    }
+
+    /// Atraso que o motor acrescenta, em amostras a 48 kHz.
+    pub fn delay_samples(self) -> usize {
+        match self {
+            Self::DeepFilter => dfn3_rs::ALGORITHM_DELAY,
+            Self::RNNoise => FRAME,
+        }
+    }
+}
+
+/// O DeepFilterNet3 só tem núcleos rápidos para x86-64 com AVX2+FMA+F16C (~0,3 ms por quadro
+/// de 10 ms); no caminho escalar leva ~5 ms por quadro (picos acima de 10 ms), arriscado demais
+/// para tempo real.
+fn deep_filter_fast() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 /// Filtro passa-altas biquad (Butterworth, 2ª ordem): tira ronco, vento e batidas na mesa.
+/// Usado com o RNNoise e nos formatos sem modelo (o DeepFilterNet3 já trata os graves sozinho,
+/// e o filtro na frente dele só piorava as medidas).
 #[derive(Clone, Copy)]
 struct HighPass {
     b0: f32,
@@ -79,6 +161,13 @@ impl HighPass {
         }
     }
 
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.x2 = 0.0;
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+    }
+
     #[inline]
     fn run(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
@@ -91,64 +180,108 @@ impl HighPass {
     }
 }
 
-/// Processador de voz. Cria uma vez por conexão; `process` não aloca.
+/// Estado do motor (alocado uma vez; trocar de modo não aloca).
+enum Model {
+    DeepFilter(Box<Denoiser>),
+    RNNoise {
+        rnn: Box<DenoiseState<'static>>,
+        inp: Box<[f32; FRAME]>,
+        out: Box<[f32; FRAME]>,
+        /// Sinal sem tratamento atrasado 1 quadro (o atraso do RNNoise), para o limite.
+        dry: Box<[f32; FRAME]>,
+        /// Parte do original misturada de volta: 10^(−limite/20).
+        dry_mix: f32,
+    },
+}
+
+/// Transição suave ao trocar a força com o processamento ligado.
+const MODE_FADE: Duration = Duration::from_millis(150);
+
+/// Processador de voz. Cria uma vez por conexão; `process` e `set_mode` não alocam.
 pub struct Voice {
     mode: NoiseMode,
     sample_rate: u32,
     frame_samples: usize,
     hp: HighPass,
-    rnn: Box<DenoiseState<'static>>,
-    inp: Vec<f32>,
-    out: Vec<f32>,
-    /// Cópia do sinal sem tratamento, atrasada para alinhar com a saída do RNNoise (modo suave).
-    dry: Vec<f32>,
-    /// Portão: ganho atual, probabilidade de voz suavizada e tempo de espera.
-    gate: f32,
-    vad: f32,
-    hold: u32,
+    engine: Engine,
+    /// `None` quando o formato não serve para os modelos (só o filtro de graves).
+    model: Option<Model>,
 }
 
-/// Parte do sinal original mantida no modo suave (≈ −12 dB de ruído em vez de −30 dB ou mais).
-const SOFT_DRY: f32 = 0.25;
-/// Ganho mínimo do portão no modo forte (−40 dB).
-const GATE_FLOOR: f32 = 0.01;
-
-/// Taxa em que o RNNoise funciona.
-const RNN_RATE: u32 = 48_000;
+/// Taxa em que os modelos funcionam.
+const MODEL_RATE: u32 = 48_000;
 
 impl Voice {
     /// Processador para o formato padrão (48 kHz, quadros de [`FRAME`]).
     pub fn new(mode: NoiseMode) -> Self {
-        Self::with_format(mode, RNN_RATE, FRAME)
+        Self::with_format(mode, MODEL_RATE, FRAME)
     }
 
-    /// Processador para o formato real do fluxo. Fora de 48 kHz / múltiplos de [`FRAME`] o
-    /// RNNoise não roda (só o filtro de graves, na taxa certa).
+    /// Processador para o formato real do fluxo, com o melhor motor desta CPU. Fora de 48 kHz /
+    /// múltiplos de [`FRAME`] os modelos não rodam (só o filtro de graves, na taxa certa).
     pub fn with_format(mode: NoiseMode, sample_rate: u32, frame_samples: usize) -> Self {
+        Self::with_engine(mode, sample_rate, frame_samples, Engine::preferred())
+    }
+
+    /// Como [`Voice::with_format`], escolhendo o motor (testes e banco de medidas).
+    pub fn with_engine(mode: NoiseMode, sample_rate: u32, frame_samples: usize, engine: Engine) -> Self {
         // filtro de 80 Hz só faz sentido abaixo de Nyquist
         let fc = 80f32.min(sample_rate.max(1) as f32 * 0.25);
-        Self {
-            mode,
-            sample_rate,
-            frame_samples,
-            hp: HighPass::new(fc, sample_rate.max(1) as f32),
-            rnn: DenoiseState::new(),
-            inp: vec![0.0; FRAME],
-            out: vec![0.0; FRAME],
-            dry: vec![0.0; FRAME],
-            gate: 1.0,
-            vad: 1.0,
-            hold: 0,
-        }
+        let model = model_fits(sample_rate, frame_samples).then(|| match engine {
+            Engine::DeepFilter => {
+                let mut d = Box::new(Denoiser::new());
+                // nunca zera quadros (mín. abaixo do piso do SNR local, −15 dB), nunca passa direto
+                // em SNR alto e sempre aplica o filtro profundo (ver a documentação do módulo)
+                d.set_thresholds(-20.0, 30.0, 100.0);
+                d.set_attenuation_limit(mode.limit_db(engine));
+                Model::DeepFilter(d)
+            }
+            Engine::RNNoise => Model::RNNoise {
+                rnn: DenoiseState::new(),
+                inp: Box::new([0.0; FRAME]),
+                out: Box::new([0.0; FRAME]),
+                dry: Box::new([0.0; FRAME]),
+                dry_mix: db_to_mix(mode.limit_db(engine)),
+            },
+        });
+        Self { mode, sample_rate, frame_samples, hp: HighPass::new(fc, sample_rate.max(1) as f32), engine, model }
     }
 
     pub fn mode(&self) -> NoiseMode {
         self.mode
     }
 
+    /// Troca a força na hora, sem alocar (pode ser chamado com a trava do áudio). Entre modos
+    /// ligados a mudança é gradual (150 ms); ao religar, o motor recomeça do zero.
     pub fn set_mode(&mut self, mode: NoiseMode) {
-        if mode != self.mode {
-            *self = Voice::with_format(mode, self.sample_rate, self.frame_samples);
+        if mode == self.mode {
+            return;
+        }
+        let was_off = self.mode == NoiseMode::Off;
+        self.mode = mode;
+        if mode == NoiseMode::Off {
+            return;
+        }
+        if was_off {
+            self.hp.reset();
+        }
+        let lim = mode.limit_db(self.engine);
+        match &mut self.model {
+            Some(Model::DeepFilter(d)) => {
+                if was_off {
+                    d.set_attenuation_limit(lim);
+                    d.reset();
+                } else {
+                    d.set_attenuation_limit_smooth(lim, MODE_FADE);
+                }
+            }
+            Some(Model::RNNoise { dry, dry_mix, .. }) => {
+                if was_off {
+                    dry.fill(0.0);
+                }
+                *dry_mix = db_to_mix(lim);
+            }
+            None => {}
         }
     }
 
@@ -157,90 +290,83 @@ impl Voice {
         (self.sample_rate, self.frame_samples)
     }
 
-    /// A redução de ruído (RNNoise) está realmente atuando neste formato? `false` com o modo
-    /// desligado ou com taxa/quadro que o RNNoise não aceita.
-    pub fn active(&self) -> bool {
-        self.mode != NoiseMode::Off && rnn_fits(self.sample_rate, self.frame_samples)
+    /// Motor usado quando o modelo roda.
+    pub fn engine(&self) -> Engine {
+        self.engine
     }
 
-    /// Probabilidade de voz do último quadro (0 a 1), para a interface.
-    pub fn voice_probability(&self) -> f32 {
-        self.vad
+    /// A redução de ruído está realmente atuando neste formato? `false` com o modo
+    /// desligado ou com taxa/quadro que os modelos não aceitam.
+    pub fn active(&self) -> bool {
+        self.mode != NoiseMode::Off && self.model.is_some()
+    }
+
+    /// Atraso que o tratamento acrescenta agora, em amostras da taxa do fluxo.
+    pub fn delay_samples(&self) -> usize {
+        if self.active() {
+            self.engine.delay_samples()
+        } else {
+            0
+        }
     }
 
     /// Trata um quadro (escala ±1) no lugar. A 48 kHz, quadros múltiplos de [`FRAME`] passam
-    /// pelo RNNoise em pedaços de [`FRAME`]; nos outros formatos, só o filtro de graves.
+    /// pelo modelo em pedaços de [`FRAME`]; nos outros formatos, só o filtro de graves.
     pub fn process(&mut self, frame: &mut [f32]) {
         if self.mode == NoiseMode::Off || frame.is_empty() {
             return;
         }
-        if !rnn_fits(self.sample_rate, frame.len()) {
+        let Some(model) = self.model.as_mut() else {
+            for s in frame.iter_mut() {
+                *s = self.hp.run(*s);
+            }
+            return;
+        };
+        if !frame.len().is_multiple_of(FRAME) {
+            // quadro fora do formato combinado (não deve acontecer): só o filtro de graves
             for s in frame.iter_mut() {
                 *s = self.hp.run(*s);
             }
             return;
         }
         for chunk in frame.as_chunks_mut::<FRAME>().0 {
-            self.process_chunk(chunk);
-        }
-    }
-
-    fn process_chunk(&mut self, frame: &mut [f32]) {
-        for (d, s) in self.inp.iter_mut().zip(frame.iter()) {
-            // o RNNoise trabalha na escala de 16 bits
-            *d = self.hp.run(*s) * 32768.0;
-        }
-        let vad = self.rnn.process_frame(&mut self.out, &self.inp);
-        // a saída do RNNoise sai com um quadro de atraso: o sinal original guardado agora
-        // é misturado no próximo quadro, alinhado
-        match self.mode {
-            NoiseMode::Soft => {
-                for i in 0..FRAME {
-                    let wet = self.out[i] * (1.0 / 32768.0);
-                    frame[i] = wet * (1.0 - SOFT_DRY) + self.dry[i] * SOFT_DRY;
+            match model {
+                Model::DeepFilter(d) => {
+                    d.process_frame(chunk);
                 }
-                for (d, s) in self.dry.iter_mut().zip(self.inp.iter()) {
-                    *d = *s * (1.0 / 32768.0);
+                Model::RNNoise { rnn, inp, out, dry, dry_mix } => {
+                    for (d, s) in inp.iter_mut().zip(chunk.iter()) {
+                        // o RNNoise trabalha na escala de 16 bits
+                        *d = self.hp.run(*s) * 32768.0;
+                    }
+                    rnn.process_frame(&mut out[..], &inp[..]);
+                    // a saída sai com um quadro de atraso: o original guardado no quadro anterior
+                    // está alinhado com ela
+                    let m = *dry_mix;
+                    for i in 0..FRAME {
+                        chunk[i] = out[i] * (1.0 / 32768.0) * (1.0 - m) + dry[i] * m;
+                        dry[i] = inp[i] * (1.0 / 32768.0);
+                    }
                 }
             }
-            NoiseMode::Normal => {
-                for i in 0..FRAME {
-                    frame[i] = self.out[i] * (1.0 / 32768.0);
-                }
-            }
-            NoiseMode::Strong => {
-                // abre rápido quando há voz, segura 300 ms e fecha devagar (sem cortar finais de palavra)
-                self.vad = if vad > self.vad { vad } else { self.vad * 0.7 + vad * 0.3 };
-                let target = if self.vad > 0.5 {
-                    self.hold = 30;
-                    1.0
-                } else if self.hold > 0 {
-                    self.hold -= 1;
-                    1.0
-                } else {
-                    GATE_FLOOR
-                };
-                // ataque ≈ 2 ms, liberação ≈ 120 ms
-                let k = if target > self.gate { 0.01 } else { 0.0004 };
-                for i in 0..FRAME {
-                    self.gate += (target - self.gate) * k;
-                    frame[i] = self.out[i] * (1.0 / 32768.0) * self.gate;
-                }
-                return;
-            }
-            NoiseMode::Off => {}
         }
-        self.vad = vad;
     }
 }
 
-fn rnn_fits(sample_rate: u32, frame_samples: usize) -> bool {
-    sample_rate == RNN_RATE && frame_samples > 0 && frame_samples.is_multiple_of(FRAME)
+/// Limite de atenuação → fração do original misturada de volta.
+fn db_to_mix(db: f32) -> f32 {
+    10f32.powf(-db / 20.0)
+}
+
+fn model_fits(sample_rate: u32, frame_samples: usize) -> bool {
+    sample_rate == MODEL_RATE && frame_samples > 0 && frame_samples.is_multiple_of(FRAME)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ENGINES: [Engine; 2] = [Engine::DeepFilter, Engine::RNNoise];
 
     fn tone(f: f32, amp: f32, n: usize, start: usize) -> Vec<f32> {
         (0..n).map(|i| amp * (2.0 * std::f32::consts::PI * f * (start + i) as f32 / 48_000.0).sin()).collect()
@@ -272,71 +398,96 @@ mod tests {
         assert!((rms(&mid[24_000..]) / (0.5 * 0.707) - 1.0).abs() < 0.05, "1 kHz deveria passar intacto");
     }
 
-    #[test]
-    fn removes_steady_noise() {
-        for mode in [NoiseMode::Soft, NoiseMode::Normal, NoiseMode::Strong] {
-            let mut v = Voice::new(mode);
-            let mut seed = 7;
-            let mut tail = Vec::new();
-            for k in 0..300 {
-                let mut f = noise(FRAME, 0.05, &mut seed);
-                v.process(&mut f);
-                if k >= 200 {
-                    tail.extend_from_slice(&f);
-                }
-            }
-            let att = 20.0 * (rms(&tail) / (0.05 / 3f32.sqrt())).log10();
-            let want = match mode {
-                NoiseMode::Soft => -9.0,
-                _ => -15.0,
-            };
-            assert!(att < want, "{mode:?}: ruído só caiu {att:.1} dB");
-        }
-    }
-
-    #[test]
-    fn soft_mix_is_aligned() {
-        // com o original alinhado, um tom limpo passa sem cancelamento (sem efeito "pente")
-        let mut v = Voice::new(NoiseMode::Soft);
-        let mut out = Vec::new();
-        for k in 0..200 {
-            let mut f = tone(440.0, 0.3, FRAME, k * FRAME);
+    /// Atenuação do ruído branco estável (dB) depois de 2 s de adaptação.
+    fn steady_noise_attenuation(engine: Engine, mode: NoiseMode) -> f32 {
+        let mut v = Voice::with_engine(mode, 48_000, FRAME, engine);
+        let mut seed = 7;
+        let mut tail = Vec::new();
+        for k in 0..300 {
+            let mut f = noise(FRAME, 0.05, &mut seed);
             v.process(&mut f);
-            if k >= 100 {
-                out.extend_from_slice(&f);
+            if k >= 200 {
+                tail.extend_from_slice(&f);
             }
         }
-        // o tom não é voz, então o RNNoise atenua; o que sobra deve ser ao menos a parte original
-        assert!(rms(&out) > 0.3 * 0.707 * SOFT_DRY * 0.8, "rms {}", rms(&out));
+        20.0 * (rms(&tail) / (0.05 / 3f32.sqrt())).log10()
     }
 
     #[test]
-    fn measure_delay() {
-        // mede o atraso do RNNoise por correlação cruzada com um sinal rico (ruído forte)
-        let mut st = DenoiseState::new();
+    fn removes_steady_noise_within_limit() {
+        for engine in ENGINES {
+            for mode in [NoiseMode::Soft, NoiseMode::Normal, NoiseMode::Strong] {
+                let att = steady_noise_attenuation(engine, mode);
+                let lim = mode.limit_db(engine);
+                // cai bastante, mas nunca além do limite (sem silêncio "de portão")
+                assert!(att < -0.6 * lim, "{engine:?} {mode:?}: ruído só caiu {att:.1} dB");
+                assert!(att > -lim - 1.5, "{engine:?} {mode:?}: caiu {att:.1} dB, além do limite de {lim} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn stronger_modes_remove_more() {
+        for engine in ENGINES {
+            let a = [NoiseMode::Soft, NoiseMode::Normal, NoiseMode::Strong].map(|m| steady_noise_attenuation(engine, m));
+            assert!(a[0] > a[1] + 3.0 && a[1] > a[2] + 3.0, "{engine:?}: {a:?}");
+        }
+    }
+
+    /// Mede o atraso por correlação cruzada com ruído forte (os dois modelos com limite 0 dB
+    /// ou quase devolvem o original atrasado).
+    fn measured_delay(v: &mut Voice) -> usize {
         let mut seed = 99;
         let mut xin = Vec::new();
         let mut xout = Vec::new();
-        let mut o = vec![0.0; FRAME];
         for _ in 0..100 {
-            let f: Vec<f32> = noise(FRAME, 0.5, &mut seed).iter().map(|v| v * 32768.0).collect();
-            st.process_frame(&mut o, &f);
+            let f = noise(FRAME, 0.5, &mut seed);
+            let mut o = f.clone();
+            v.process(&mut o);
             xin.extend_from_slice(&f);
             xout.extend_from_slice(&o);
         }
         let mut best = (0, 0f64);
-        for lag in 0..1200 {
-            let c: f64 = (20_000..40_000).map(|i| xin[i] as f64 * xout[i + lag] as f64).sum();
+        for lag in 0..2400 {
+            let c: f64 = (10_000..30_000).map(|i| xin[i] as f64 * xout[i + lag] as f64).sum();
             if c.abs() > best.1.abs() {
                 best = (lag, c);
             }
         }
-        println!("atraso do RNNoise: {} amostras", best.0);
-        assert_eq!(best.0, FRAME, "o modo suave assume atraso de 1 quadro");
+        best.0
     }
 
     #[test]
-    fn active_only_where_rnnoise_runs() {
+    fn reported_delay_matches_measured() {
+        for engine in ENGINES {
+            let mut v = Voice::with_engine(NoiseMode::Soft, 48_000, FRAME, engine);
+            assert_eq!(measured_delay(&mut v), v.delay_samples(), "{engine:?}");
+        }
+        assert_eq!(Engine::DeepFilter.delay_samples(), 1440);
+        assert_eq!(Voice::new(NoiseMode::Off).delay_samples(), 0);
+        assert_eq!(Voice::with_format(NoiseMode::Normal, 16_000, 160).delay_samples(), 0);
+    }
+
+    #[test]
+    fn mode_switch_is_in_place() {
+        for engine in ENGINES {
+            let mut v = Voice::with_engine(NoiseMode::Off, 48_000, FRAME, engine);
+            let mut seed = 5;
+            for m in [NoiseMode::Normal, NoiseMode::Soft, NoiseMode::Strong, NoiseMode::Off, NoiseMode::Normal] {
+                v.set_mode(m);
+                assert_eq!(v.mode(), m);
+                assert_eq!(v.active(), m != NoiseMode::Off);
+                for _ in 0..20 {
+                    let mut f = noise(FRAME, 0.05, &mut seed);
+                    v.process(&mut f);
+                    assert!(f.iter().all(|x| x.is_finite()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn active_only_where_model_runs() {
         assert!(Voice::new(NoiseMode::Normal).active());
         assert!(!Voice::new(NoiseMode::Off).active());
         assert!(Voice::with_format(NoiseMode::Normal, 48_000, 960).active());
@@ -363,26 +514,30 @@ mod tests {
         }
         assert!((rms(&hi) / (0.5 * 0.707) - 1.0).abs() < 0.05);
         assert!(rms(&lo) < 0.5 * 0.707 * 0.2);
-        // 48 kHz com quadros de 960: o RNNoise roda nos dois pedaços
-        let mut v = Voice::with_format(NoiseMode::Normal, 48_000, 960);
-        let mut seed = 3;
-        let mut tail = Vec::new();
-        for k in 0..150 {
-            let mut f = noise(960, 0.05, &mut seed);
-            v.process(&mut f);
-            if k >= 100 {
-                tail.extend_from_slice(&f);
+        // 48 kHz com quadros de 960: o modelo roda nos dois pedaços
+        for engine in ENGINES {
+            let mut v = Voice::with_engine(NoiseMode::Normal, 48_000, 960, engine);
+            let mut seed = 3;
+            let mut tail = Vec::new();
+            for k in 0..150 {
+                let mut f = noise(960, 0.05, &mut seed);
+                v.process(&mut f);
+                if k >= 100 {
+                    tail.extend_from_slice(&f);
+                }
             }
+            assert!(20.0 * (rms(&tail) / (0.05 / 3f32.sqrt())).log10() < -10.0, "{engine:?}");
         }
-        assert!(20.0 * (rms(&tail) / (0.05 / 3f32.sqrt())).log10() < -15.0);
     }
 
     #[test]
     fn off_is_bit_exact() {
-        let mut v = Voice::new(NoiseMode::Off);
-        let orig = tone(300.0, 0.4, FRAME, 0);
-        let mut f = orig.clone();
-        v.process(&mut f);
-        assert_eq!(f, orig);
+        for engine in ENGINES {
+            let mut v = Voice::with_engine(NoiseMode::Off, 48_000, FRAME, engine);
+            let orig = tone(300.0, 0.4, FRAME, 0);
+            let mut f = orig.clone();
+            v.process(&mut f);
+            assert_eq!(f, orig);
+        }
     }
 }

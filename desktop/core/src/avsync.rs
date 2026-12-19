@@ -27,6 +27,8 @@ pub struct AudioLatency {
     pub network_ms: f32,
     /// Ocupação atual do jitter buffer.
     pub jitter_buffer_ms: f32,
+    /// Atraso da redução de ruído (0 desligada; 30 ms com o DeepFilterNet3).
+    pub dsp_ms: f32,
     /// Buffer da placa de som (quando conhecido).
     pub output_ms: f32,
     pub total_ms: f32,
@@ -45,7 +47,8 @@ pub fn audio_latency(playout: &Playout, net: &NetStats, output: Option<&OutputIn
     let output_ms = output
         .and_then(|o| o.buffer_frames.filter(|_| o.sample_rate > 0).map(|b| b as f32 * 1000.0 / o.sample_rate as f32))
         .unwrap_or(0.0);
-    AudioLatency { capture_ms, network_ms, jitter_buffer_ms, output_ms, total_ms: capture_ms + network_ms + jitter_buffer_ms + output_ms }
+    let dsp_ms = playout.noise_delay_ms();
+    AudioLatency { capture_ms, network_ms, jitter_buffer_ms, dsp_ms, output_ms, total_ms: capture_ms + network_ms + jitter_buffer_ms + dsp_ms + output_ms }
 }
 
 /// Maior atraso que a linha de atraso aceita (acima disso algo está errado; melhor não sincronizar).
@@ -167,6 +170,13 @@ mod tests {
         assert_eq!(a.network_ms, 4.0);
         assert_eq!(a.jitter_buffer_ms, 30.0);
         assert_eq!(a.output_ms, 5.0);
+        assert_eq!(a.dsp_ms, 0.0);
         assert_eq!(a.total_ms, 59.0);
+        // com a redução de ruído ligada entra o atraso do modelo
+        p.set_noise(crate::dsp::NoiseMode::Normal);
+        let a = audio_latency(&p, &n, Some(&o));
+        let want = crate::dsp::Engine::preferred().delay_samples() as f32 / 48.0;
+        assert_eq!(a.dsp_ms, want);
+        assert_eq!(a.total_ms, 59.0 + want);
     }
 }

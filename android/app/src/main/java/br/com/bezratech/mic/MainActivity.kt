@@ -167,10 +167,10 @@ class MainActivity : ComponentActivity() {
                             switchCamera = { MicService.send(this, MicService.ACTION_SWITCH_CAMERA) },
                             startUpdate = { Updater.start(this) },
                             allowUpdates = { Updater.openPermission(this) },
-                            openDownloadPage = {
-                                // sem navegador instalado, startActivity lança ActivityNotFoundException
-                                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Davibzf/BezraMic/releases/latest/download/BezraMic-Android.apk"))) }
-                            },
+                            // reinstalação única (versões com chave temporária): salva o APK em Downloads e depois desinstala
+                            openDownloadPage = { Updater.prepareReinstall(this) },
+                            uninstallForUpdate = { Updater.uninstallForReinstall(this) },
+                            confirmUpdate = { Updater.confirmInstall(this) },
                         ),
                         update,
                     )
@@ -184,8 +184,16 @@ class MainActivity : ComponentActivity() {
         hasMic = micGranted()
         syncCamera()
         Updater.onResume(this)
+        // acabou de atualizar com o microfone ligado: religa agora, com o app na tela e a permissão
+        // já dada (nunca sozinho em segundo plano; a marca vale uma vez só)
+        if (Updater.consumeRestoreAfterUpdate(this) && micGranted() && MicState.ui.value.phase == Phase.OFF) startService()
         // o serviço não confere os endereços sozinho quando ocioso: atualiza ao abrir o app
         MicService.send(this, MicService.ACTION_REFRESH)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        Updater.onPause()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

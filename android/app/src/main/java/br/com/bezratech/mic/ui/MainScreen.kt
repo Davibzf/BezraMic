@@ -111,7 +111,12 @@ data class Actions(
     val updateSettings: (MicSettings) -> Unit,
     val startUpdate: () -> Unit = {},
     val allowUpdates: () -> Unit = {},
+    /** Reinstalação única (chave antiga): salva o APK em Downloads. */
     val openDownloadPage: () -> Unit = {},
+    /** Reinstalação única, passo 2: abre a desinstalação do Android. */
+    val uninstallForUpdate: () -> Unit = {},
+    /** Reabre a janela de confirmação da instalação (barrada ou fechada antes). */
+    val confirmUpdate: () -> Unit = {},
     /** Pede a permissão de câmera (ou abre os ajustes do app, se o Android não perguntar mais). */
     val allowCamera: () -> Unit = {},
     /** Atalho "trocar câmera": o celular troca e avisa o PC. */
@@ -206,7 +211,7 @@ private fun Hero(ui: UiState, level: () -> Float, actions: Actions) {
         MicButton(ui, level, onClick = if (streaming) { if (ui.audioOn) actions.toggleMute else ({}) } else actions.toggleActive)
         Spacer(Modifier.height(18.dp))
         val (title, sub) = when (ui.phase) {
-            Phase.OFF -> "Toque para ativar" to "O celular vira o microfone do seu computador."
+            Phase.OFF -> "Toque para ativar" to "O celular vira o microfone e a webcam do seu computador."
             Phase.LISTENING -> "Aguardando o computador" to "Abra o Bezra Mic no PC e clique em Conectar."
             Phase.STREAMING -> (ui.clientName ?: "Computador") to listOfNotNull(
                 ui.transport, ui.clientAddress,
@@ -369,18 +374,34 @@ private fun PillButton(text: String, primary: Boolean, icon: ImageVector? = null
 @Composable
 private fun UpdateCard(u: Updater.State, actions: Actions, streaming: Boolean = false) {
     val (title, text, button) = when (u.stage) {
-        Updater.Stage.AVAILABLE -> Triple("Nova versão ${u.version}", "Atualize em um toque, sem sair do app.", "Atualizar")
-        Updater.Stage.DOWNLOADING -> Triple("Baixando ${u.version}…", "${(u.progress * 100).roundToInt()}%", null)
+        Updater.Stage.AVAILABLE -> Triple("Nova versão ${u.version}", u.message ?: "Atualize em um toque, sem sair do app.", "Atualizar")
+        Updater.Stage.DOWNLOADING -> Triple(
+            if (u.forReinstall) "Salvando ${u.version} em Downloads…" else "Baixando ${u.version}…",
+            "${(u.progress * 100).roundToInt()}%",
+            null,
+        )
         Updater.Stage.NEEDS_PERMISSION -> Triple(
             "Falta uma permissão",
             "Na próxima tela, ative \"Permitir desta fonte\" e volte. Só é pedido uma vez.",
             "Permitir",
         )
-        Updater.Stage.INSTALLING -> Triple("Instalando ${u.version}…", "Confirme na janela do Android. Depois, toque na notificação para abrir a versão nova.", null)
+        Updater.Stage.INSTALLING -> if (u.confirmPending) Triple(
+            "Instalando ${u.version}…",
+            "Toque em Instalar/Atualizar na janela do Android. Se ela não apareceu ou foi fechada, toque em Confirmar.",
+            "Confirmar",
+        ) else Triple("Instalando ${u.version}…", "Aguarde alguns segundos; o app reabre pela notificação.", null)
         Updater.Stage.NEEDS_REINSTALL -> Triple(
-            "Atualização ${u.version}: reinstalação única",
-            "Esta versão do app foi assinada com uma chave antiga. Desinstale o Bezra Mic e instale o arquivo baixado. Depois disso, as próximas atualizações serão por aqui.",
-            "Baixar",
+            "Versão ${u.version}: reinstale só desta vez",
+            u.message ?: ("As versões antigas foram assinadas com uma chave provisória, então o Android pede para reinstalar uma única vez; " +
+                "depois, as atualizações voltam a ser automáticas."),
+            "Reinstalar",
+        )
+        Updater.Stage.REINSTALL_READY -> Triple(
+            "Pronto para reinstalar ${u.version}",
+            u.message ?: ((if (u.savedFile != null) "Salvei ${u.savedFile} em Downloads. " else "Espere o download terminar. ") +
+                "1) Toque em Desinstalar. 2) Abra Arquivos > Downloads e toque no arquivo para instalar. " +
+                "O PIN de pareamento muda; o PC pede o novo PIN sozinho."),
+            "Desinstalar",
         )
         Updater.Stage.ERROR -> Triple("Falha na atualização", u.message ?: "", "Tentar de novo")
         Updater.Stage.IDLE -> Triple("", "", null)
@@ -408,6 +429,8 @@ private fun UpdateCard(u: Updater.State, actions: Actions, streaming: Boolean = 
                 PillButton(button, primary = true, onClick = when (u.stage) {
                     Updater.Stage.NEEDS_PERMISSION -> actions.allowUpdates
                     Updater.Stage.NEEDS_REINSTALL -> actions.openDownloadPage
+                    Updater.Stage.REINSTALL_READY -> actions.uninstallForUpdate
+                    Updater.Stage.INSTALLING -> actions.confirmUpdate
                     else -> actions.startUpdate
                 })
             }
@@ -766,8 +789,8 @@ private fun AudioCard(s: MicSettings, actions: Actions) {
             valueRange = -12f..24f,
             colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Bz.Coral500, inactiveTrackColor = Bz.Border),
         )
-        Toggle("Supressão de ruído", "Filtro do próprio celular para ventilador, ar-condicionado e rua.", s.noiseSuppression) { actions.updateSettings(s.copy(noiseSuppression = it)) }
-        Toggle("Ganho automático", "Nivela voz baixa e alta automaticamente.", s.autoGain) { actions.updateSettings(s.copy(autoGain = it)) }
+        Toggle("Supressão de ruído do celular", "Deixe desligada: o PC já tira o ruído com IA. As duas juntas cortam a voz e deixam o som robótico.", s.noiseSuppression) { actions.updateSettings(s.copy(noiseSuppression = it)) }
+        Toggle("Ganho automático do celular", "Nivela voz baixa e alta, mas faz o ruído subir e descer nas pausas. Prefira o ganho manual.", s.autoGain) { actions.updateSettings(s.copy(autoGain = it)) }
         Toggle("Anti-perda no Wi-Fi", "Envia cada trecho duas vezes: zero cortes em redes instáveis (usa ~1,5 Mb/s).", s.redundancy) { actions.updateSettings(s.copy(redundancy = it)) }
         Toggle("Manter tela ligada", "Útil em lives longas com o celular no suporte.", s.keepScreenOn) { actions.updateSettings(s.copy(keepScreenOn = it)) }
 

@@ -9,6 +9,8 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
@@ -145,6 +147,15 @@ class CaptureEngine(
         return null
     }
 
+    /**
+     * Liga o efeito do Android se o usuário pediu; senão, desliga um efeito que o aparelho tenha
+     * ligado sozinho. Na fonte "Chamada" só liga (não mexe nos filtros de ligação do aparelho).
+     */
+    private fun <T : AudioEffect> platformEffect(available: Boolean, wanted: Boolean, callSource: Boolean, create: () -> T?): T? {
+        if (!available || (!wanted && callSource)) return null
+        return runCatching { create()?.apply { enabled = wanted } }.getOrNull()
+    }
+
     private var lastError = ""
     private var reported: String? = null
 
@@ -185,14 +196,15 @@ class CaptureEngine(
                     continue
                 }
                 var readFailed = false
-                var ns: NoiseSuppressor? = null
-                var agc: AutomaticGainControl? = null
-                if (settings.noiseSuppression && NoiseSuppressor.isAvailable()) {
-                    ns = runCatching { NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
-                }
-                if (settings.autoGain && AutomaticGainControl.isAvailable()) {
-                    agc = runCatching { AutomaticGainControl.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
-                }
+                // Filtros do Android: o PC já tira o ruído com IA, e o tratamento duplo (filtro do
+                // celular + IA do PC) corta o começo/fim das palavras e deixa a voz robótica. Fora da
+                // fonte "Chamada" (onde os filtros de ligação são o objetivo), vários aparelhos ligam
+                // supressão/ganho/eco sozinhos na sessão: aqui eles ficam exatamente como o usuário
+                // escolheu (desligados por padrão).
+                val callSource = rec.audioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                val ns = platformEffect(NoiseSuppressor.isAvailable(), settings.noiseSuppression, callSource) { NoiseSuppressor.create(rec.audioSessionId) }
+                val agc = platformEffect(AutomaticGainControl.isAvailable(), settings.autoGain, callSource) { AutomaticGainControl.create(rec.audioSessionId) }
+                val aec = platformEffect(AcousticEchoCanceler.isAvailable(), false, callSource) { AcousticEchoCanceler.create(rec.audioSessionId) }
                 try {
                     while (running && micEnabled) {
                         var got = 0
@@ -251,6 +263,7 @@ class CaptureEngine(
                     runCatching { rec.stop() }
                     runCatching { ns?.release() }
                     runCatching { agc?.release() }
+                    runCatching { aec?.release() }
                     runCatching { rec.release() }
                 }
                 // read() falhando logo depois de abrir (microfone tomado por outro app, servidor de

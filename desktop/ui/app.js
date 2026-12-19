@@ -433,10 +433,10 @@ function renderOutput() {
 }
 
 const NOISE_HINT = {
-  off: "Áudio original do celular, sem tratamento.",
-  soft: "Tira o ruído de fundo e mantém um pouco do ambiente. Som mais natural.",
-  normal: "A IA remove ventilador, ar-condicionado, trânsito e chiado, preservando a voz.",
-  strong: "Igual à IA e ainda silencia entre as falas: some teclado, cliques e barulhos curtos.",
+  off: "Áudio original do celular, sem tratamento e sem atraso.",
+  soft: "Tira cerca de 12 dB do ruído e mantém um pouco do ambiente. O som mais natural.",
+  normal: "A IA tira cerca de 24 dB de ventilador, ar-condicionado, rua, teclado e chiado, sem cortar a voz.",
+  strong: "Tira cerca de 40 dB: quase silêncio entre as falas. Para lugares bem barulhentos.",
 };
 
 function renderControls() {
@@ -450,7 +450,7 @@ function renderControls() {
   const noise = S.noise || "normal";
   setSeg("#noise", noise);
   $("#noise-hint").textContent = NOISE_HINT[noise] || "";
-  $("#noise-val").textContent = noise === "off" ? "" : "RNNoise";
+  $("#noise-val").textContent = noise === "off" ? "" : S.noiseEngine || "IA";
 
   const mt = $("#mon-toggle");
   mt.checked = !!S.monitorEnabled;
@@ -1166,7 +1166,7 @@ function createDemoBackend() {
       : q === "idle" || q === "nocable"
       ? { status: "idle", redundancy: false, attempt: 0 }
       : { status: "connected", deviceName: "Galaxy S24 do Davi", deviceId: "a1", transport: "wifi", address: "192.168.0.14", sampleRate: 48000, frameMs: 10, redundancy: true, attempt: 0 },
-    phoneMuted: false, phoneBattery: 82, muted: false, gainDb: 3, latency: "balanced", noise: "normal",
+    phoneMuted: false, phoneBattery: 82, muted: false, gainDb: 3, latency: "balanced", noise: "normal", noiseEngine: "DeepFilterNet",
     autoReconnect: true, connectOnStart: true, startMinimized: false, closeToTray: true,
     theme: q === "light" ? "light" : "dark", shortcut: "CommandOrControl+Shift+M", shortcutOk: params.get("shortcut") !== "busy",
     outputs: q === "nocable" ? ["Alto-falantes (Realtek(R) Audio)", "Fones (WH-1000XM5)"] : ["CABLE Input (VB-Audio Virtual Cable)", "Alto-falantes (Realtek(R) Audio)", "Fones (WH-1000XM5)"],

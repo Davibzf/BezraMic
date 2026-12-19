@@ -14,7 +14,7 @@ use bezra_mic_core::adb::{Adb, AdbDevice};
 use bezra_mic_core::auth::normalize_pin;
 use bezra_mic_core::avsync;
 use bezra_mic_core::discovery::Discovery;
-use bezra_mic_core::dsp::NoiseMode;
+use bezra_mic_core::dsp::{Engine as NoiseEngine, NoiseMode};
 use bezra_mic_core::output::{self, AudioEngine, OutputInfo};
 use bezra_mic_core::playout::{LatencyProfile, Playout, StreamFormat};
 use bezra_mic_core::protocol::{CameraFacing, FailReason, MediaCaps, PhoneState, Transport, VideoState, VideoStatus, TCP_PORT};
@@ -150,6 +150,8 @@ pub struct Snapshot {
     pub gain_db: f32,
     pub latency: String,
     pub noise: String,
+    /// Rede neural da redução de ruído nesta CPU ("DeepFilterNet" ou "RNNoise").
+    pub noise_engine: String,
     pub auto_reconnect: bool,
     pub connect_on_start: bool,
     pub start_minimized: bool,
@@ -1653,6 +1655,7 @@ impl Engine {
             gain_db: s.gain_db,
             latency: s.latency.clone(),
             noise: s.noise.clone(),
+            noise_engine: NoiseEngine::preferred().label().into(),
             auto_reconnect: s.auto_reconnect,
             connect_on_start: s.connect_on_start,
             start_minimized: s.start_minimized,
@@ -1700,6 +1703,7 @@ impl Engine {
     fn meter(&self) -> Meter {
         let st = &self.playout.stats;
         let (peak, rms) = st.take_levels();
+        let dsp_ms = self.playout.noise_delay_ms();
         let mut g = self.inner.lock();
         let (rtt_us, bytes) = g.session.as_ref().map(|(s, _)| (s.net.rtt_us.load(Relaxed), s.net.bytes.load(Relaxed))).unwrap_or((0, 0));
         let dt = g.last_net.0.elapsed().as_secs_f32();
@@ -1732,8 +1736,8 @@ impl Engine {
             buffer_ms,
             target_ms: st.target_us.load(Relaxed) as f32 / 1000.0,
             // captura no celular (1 quadro + buffer do AudioRecord ≈ 2 quadros) + rede (RTT/2)
-            // + jitter buffer + buffer da placa
-            latency_ms: if connected { frame_ms * 2.0 + rtt_ms / 2.0 + buffer_ms + out_buf_ms } else { 0.0 },
+            // + jitter buffer + redução de ruído + buffer da placa
+            latency_ms: if connected { frame_ms * 2.0 + rtt_ms / 2.0 + buffer_ms + dsp_ms + out_buf_ms } else { 0.0 },
             received,
             concealed,
             late: st.late.load(Relaxed),

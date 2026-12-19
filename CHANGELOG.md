@@ -10,6 +10,20 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+## [1.3.4] - 2026-12-19
+
+### Novo
+- **Logo novo: microfone + webcam.** O ícone do app (PC e celular) agora mostra um microfone com a lente de uma câmera, e o app se apresenta como "celular como microfone e webcam".
+
+### Corrigido
+- **Atualização do celular não fica mais presa em "Atualizando…"**: a instalação tem prazo e é retomada sozinha; um botão "Confirmar" reabre a confirmação do Android se ela sumir; sessões antigas são descartadas. Ao terminar, o app abre normalmente.
+- Se a versão instalada tiver sido assinada com outra chave (versões antigas), o app avisa **antes** de baixar e guia a reinstalação em poucos toques, em vez de travar.
+
+### Melhorado
+- **Redução de ruído nova, com a IA DeepFilterNet3**: voz bem mais natural e sem cortes. Não existe mais portão de ruído: cada nível só limita o quanto o ruído cai (Leve −12 dB, Normal −24 dB, Forte −40 dB), então o começo e o fim das palavras chegam inteiros. Em CPUs sem AVX2 o PC usa o RNNoise com os mesmos limites. Trocar de nível é suave e não reinicia o áudio.
+- A latência mostrada e a sincronia com a câmera agora contam o atraso da redução de ruído (30 ms; zero com ela desligada).
+- **Celular sem tratamento duplo**: fora da fonte "Chamada", a supressão de ruído, o ganho automático e o cancelamento de eco que alguns aparelhos ligam sozinhos ficam desligados (a menos que você ligue), porque somados à IA do PC eles cortavam a voz.
+
 ## [1.3.3] - 2026-12-18
 
 ### Corrigido
@@ -147,7 +161,8 @@ Versão de auditoria completa de segurança e qualidade.
 - Áudio PCM de 16 bits a 48 kHz sem compressão, jitter buffer adaptativo e anti-perda por redundância.
 - Pareamento por PIN de 6 dígitos com desafio-resposta HMAC-SHA256.
 
-[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.3...HEAD
+[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.4...HEAD
+[1.3.4]: https://github.com/Davibzf/BezraMic/compare/v1.3.3...v1.3.4
 [1.3.3]: https://github.com/Davibzf/BezraMic/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/Davibzf/BezraMic/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/Davibzf/BezraMic/compare/v1.3.0...v1.3.1

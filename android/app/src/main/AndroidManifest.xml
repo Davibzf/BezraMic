@@ -23,6 +23,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- atualização pelo próprio app (o Android sempre pede confirmação ao usuário) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- reinstalação única (versões antigas com chave temporária): abrir a desinstalação do
+         Android (ACTION_DELETE) exige esta permissão desde o Android 9; é concedida sem perguntar -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
     <application
         android:allowBackup="false"

@@ -11,9 +11,9 @@ import java.security.SecureRandom
 
 /** Fonte de captura (mapeada para `MediaRecorder.AudioSource` em CaptureEngine). */
 enum class AudioSourceKind(val id: Int, val label: String, val description: String) {
-    VOICE(0, "Voz natural", "Equilíbrio entre clareza e naturalidade. Recomendado."),
-    RAW(1, "Estúdio (sem processamento)", "Som cru do microfone, máxima fidelidade. Ideal para gravação."),
-    CALL(2, "Chamada", "Cancelamento de eco e ruído do próprio celular. Bom para ambientes barulhentos."),
+    VOICE(0, "Voz natural", "Som limpo, sem filtros do celular; o PC tira o ruído com IA. Recomendado."),
+    RAW(1, "Estúdio (sem processamento)", "Som cru do microfone, máxima fidelidade. Ótimo com a redução de ruído do PC."),
+    CALL(2, "Chamada", "Filtros de ligação do celular (eco e ruído). Use só com a redução de ruído do PC desligada: as duas juntas cortam a voz."),
     CAMCORDER(3, "Ambiente", "Microfone de vídeo, capta o ambiente com mais abertura.");
 
     companion object {

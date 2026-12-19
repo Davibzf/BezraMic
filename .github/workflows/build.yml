@@ -129,6 +129,16 @@ jobs:
           set -o pipefail
           ./gradlew --no-daemon assembleRelease 2>&1 | tee ../gradle.log
           mkdir -p ../dist && cp app/build/outputs/apk/release/app-release.apk ../dist/BezraMic-Android.apk
+      - name: Publicar o certificado do APK (BezraMic-Android.cert.txt)
+        run: |
+          # O app baixa este arquivo antes do APK: se o certificado for diferente do app instalado
+          # (chave temporária), vai direto para a reinstalação guiada, sem baixar e tentar instalar à toa.
+          # É só uma dica: o app sempre confere a assinatura real do APK baixado. Entra no SHA256SUMS.
+          out=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/BezraMic-Android.apk)
+          got=$(printf '%s\n' "$out" | sed -n 's/^Signer #1 certificate SHA-256 digest: *//p' | head -1 | tr -d ': ' | tr 'A-F' 'a-f')
+          printf '%s' "$got" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::Não consegui ler o certificado do APK"; printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$got" > dist/BezraMic-Android.cert.txt
+          echo "Certificado do APK (SHA-256): $got"
       - name: Conferir o certificado do APK
         if: steps.key.outputs.temp_key == 'false'
         env:
@@ -180,7 +190,9 @@ jobs:
           name: BezraMic-Android
           if-no-files-found: ignore
           retention-days: 30
-          path: dist/BezraMic-Android.apk
+          path: |
+            dist/BezraMic-Android.apk
+            dist/BezraMic-Android.cert.txt
 
   windows:
     name: Windows (instalador)
@@ -474,7 +486,7 @@ jobs:
         if: steps.v.outputs.skip == 'false'
         working-directory: dist
         run: |
-          for f in BezraMic-Windows-Setup.exe BezraMic-Android.apk BezraMic-Linux.deb BezraMic-Linux.AppImage; do
+          for f in BezraMic-Windows-Setup.exe BezraMic-Android.apk BezraMic-Android.cert.txt BezraMic-Linux.deb BezraMic-Linux.AppImage; do
             [ -s "$f" ] || { echo "::error::Faltou $f"; exit 1; }
           done
           # O macOS (beta) é opcional; a falta dele vai para as notas da versão.

@@ -481,7 +481,7 @@ impl Playout {
 
     /// Reinicia para um novo fluxo (nova conexão).
     pub fn reset(&self, fmt: StreamFormat) {
-        // aloca o estado novo (buffers + RNNoise) fora da trava: o callback de áudio
+        // aloca o estado novo (buffers + modelo de ruído) fora da trava: o callback de áudio
         // não pode esperar por alocações
         let (profile, noise) = {
             let s = self.state.lock();
@@ -490,14 +490,8 @@ impl Playout {
         let mut fresh = State::new(fmt, profile);
         fresh.voice = Voice::with_format(noise, fmt.sample_rate, fmt.frame_samples);
         let mut s = self.state.lock();
-        while fresh.voice.mode() != s.voice.mode() {
-            // o modo mudou enquanto alocávamos: refaz (fora da trava) no modo atual e no
-            // formato novo — o processador antigo é do formato velho
-            let mode = s.voice.mode();
-            drop(s);
-            fresh.voice = Voice::with_format(mode, fmt.sample_rate, fmt.frame_samples);
-            s = self.state.lock();
-        }
+        // o modo pode ter mudado enquanto alocávamos: a troca no processador novo não aloca
+        fresh.voice.set_mode(s.voice.mode());
         fresh.profile = s.profile;
         fresh.recompute_target();
         fresh.gain = s.gain;
@@ -536,31 +530,25 @@ impl Playout {
         self.state.lock().gain = 10f32.powf(db / 20.0);
     }
 
-    /// Nível de redução de ruído (vale na hora, sem reconectar).
+    /// Nível de redução de ruído (vale na hora, sem reconectar). A troca é feita no próprio
+    /// processador, sem alocar (o modelo já existe), então pode acontecer com a trava do áudio.
     pub fn set_noise(&self, mode: NoiseMode) {
-        if self.state.lock().voice.mode() == mode {
-            return;
-        }
-        // cria o RNNoise (alocação) fora da trava e descarta o antigo também fora dela
-        let mut fmt = self.state.lock().fmt;
-        loop {
-            let mut v = Voice::with_format(mode, fmt.sample_rate, fmt.frame_samples);
-            let mut s = self.state.lock();
-            if s.fmt == fmt {
-                std::mem::swap(&mut s.voice, &mut v);
-                drop(s);
-                drop(v);
-                return;
-            }
-            // um reset trocou o formato no meio: refaz para o formato novo
-            fmt = s.fmt;
-        }
+        self.state.lock().voice.set_mode(mode);
     }
 
     /// A redução de ruído está realmente atuando no formato atual? (`false` com o modo
-    /// desligado ou com taxa/quadro que o RNNoise não aceita — só o filtro de graves roda.)
+    /// desligado ou com taxa/quadro que os modelos não aceitam — só o filtro de graves roda.)
     pub fn noise_active(&self) -> bool {
         self.state.lock().voice.active()
+    }
+
+    /// Atraso que a redução de ruído acrescenta agora, em ms (0 desligada).
+    pub fn noise_delay_ms(&self) -> f32 {
+        let s = self.state.lock();
+        if s.fmt.sample_rate == 0 {
+            return 0.0;
+        }
+        s.voice.delay_samples() as f32 * 1000.0 / s.fmt.sample_rate as f32
     }
 
     pub fn noise(&self) -> NoiseMode {

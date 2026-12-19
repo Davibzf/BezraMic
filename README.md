@@ -115,15 +115,24 @@ sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="Bezra Cam" exclusiv
 
 ## Redução de ruído
 
-Feita no PC, depois do jitter buffer, com rede neural **RNNoise** (porta em Rust `nnnoiseless`), no mesmo quadro
-de 10 ms do protocolo. O celular continua mandando o áudio original. Quatro níveis, que mudam na hora:
+Feita no PC, depois do jitter buffer, com a rede neural **DeepFilterNet3** (crate `dfn3_rs`, modelo embutido,
+MIT/Apache-2.0), no mesmo quadro de 10 ms do protocolo. O celular continua mandando o áudio original. Não há
+portão de ruído: cada nível só limita o quanto o ruído pode cair, então a voz nunca é cortada (começo e fim das
+palavras inteiros). Atraso de 30 ms (somado na latência mostrada e na sincronia com a câmera); "Desligada" é a
+cópia exata do áudio, sem atraso. Em CPUs sem AVX2 (ARM, x86 muito antigos) o motor reserva é o **RNNoise**
+(`nnnoiseless`, 10 ms) com os mesmos princípios. Quatro níveis, que mudam na hora e suavemente:
 
-| Nível | O que faz |
-|---|---|
-| Desligada | áudio original |
-| Suave | filtro de graves (80 Hz) + IA misturada com 25 % do original, alinhado: tira o ruído e mantém o ambiente |
-| **IA** (padrão) | filtro de graves + RNNoise completo: ventilador, ar-condicionado, trânsito, chiado |
-| Máxima | IA + portão guiado pela detecção de voz: silencia entre as falas (teclado, cliques) |
+| Nível | DeepFilterNet3 | RNNoise (reserva) |
+|---|---|---|
+| Desligada | áudio original | áudio original |
+| Leve | ruído até −12 dB, mantém o ambiente | ruído até −12 dB |
+| **Normal** (padrão) | ruído até −24 dB: ventilador, ar-condicionado, rua, teclado, chiado | ruído até −20 dB |
+| Forte | ruído até −40 dB: quase silêncio entre as falas | ruído até −30 dB |
+
+Dica: no celular, use a fonte "Voz natural" ou "Estúdio" e deixe a supressão de ruído e o ganho automático do
+Android desligados — o tratamento duplo (celular + PC) deixa a voz "robótica" e com cortes. O banco de medidas
+`cargo run --release -p bezra-mic-core --example noise_bench` (aceita `--clean fala.wav --noise ruido.wav`)
+mede ataques e caudas das palavras, quedas no meio da fala, ruído residual e oscilação do ruído.
 
 ## Portas
 
