@@ -10,6 +10,11 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+## [1.3.5] - 2026-12-19
+
+### Corrigido
+- **APK do Android agora sai sempre com a chave oficial do Bezra Mic.** Instale esta versão uma última vez (desinstalando a antiga); daí em diante o celular se atualiza pelo próprio app, com um toque, sem desinstalar.
+
 ## [1.3.4] - 2026-12-19
 
 ### Novo
@@ -161,7 +166,8 @@ Versão de auditoria completa de segurança e qualidade.
 - Áudio PCM de 16 bits a 48 kHz sem compressão, jitter buffer adaptativo e anti-perda por redundância.
 - Pareamento por PIN de 6 dígitos com desafio-resposta HMAC-SHA256.
 
-[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.4...HEAD
+[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.5...HEAD
+[1.3.5]: https://github.com/Davibzf/BezraMic/compare/v1.3.4...v1.3.5
 [1.3.4]: https://github.com/Davibzf/BezraMic/compare/v1.3.3...v1.3.4
 [1.3.3]: https://github.com/Davibzf/BezraMic/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/Davibzf/BezraMic/compare/v1.3.1...v1.3.2

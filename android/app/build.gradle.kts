@@ -24,8 +24,8 @@ android {
         applicationId = "br.com.bezratech.mic"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.3.4"
+        versionCode = 12
+        versionName = "1.3.5"
         // SHA-256 do certificado oficial de release (BEZRA_RELEASE_CERT_SHA256 ou -PBEZRA_RELEASE_CERT_SHA256).
         // Com ele, a atualização pelo app recusa APK assinado por outra chave em vez de sugerir reinstalar.
         // Vazio (builds locais/PR): mantém o comportamento antigo.
