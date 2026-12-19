@@ -485,31 +485,61 @@ function paintRange(r) {
   r.style.setProperty("--p", p + "%");
 }
 
+const UPD_ICON = {
+  download: '<svg viewBox="0 0 24 24"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
+  spin: '<svg viewBox="0 0 24 24" class="spin"><path d="M21 12a9 9 0 1 1-6.2-8.55"/></svg>',
+  ready: '<svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>',
+  error: '<svg viewBox="0 0 24 24"><path d="M12 8v5"/><path d="M12 16.5h.01"/><circle cx="12" cy="12" r="9"/></svg>',
+};
+let updIcon = "";
+
 function renderUpdate() {
   const u = S.update;
   const bar = $("#update-bar");
-  bar.classList.toggle("hidden", !u);
+  const overlay = $("#update-overlay");
+  // instalando: a faixa some e entra a tela de instalação
+  const installing = !!u && u.state === "installing";
+  overlay.classList.toggle("hidden", !installing);
+  bar.classList.toggle("hidden", !u || installing);
   if (!u) return;
+  $("#uo-ver").textContent = u.version ? "Versão " + u.version : "";
+  if (installing) return;
   bar.classList.toggle("error", u.state === "error");
-  const btn = $("#update-action");
-  const prog = $("#update-progress");
-  prog.classList.toggle("hidden", u.state !== "downloading");
-  $("#update-fill").style.width = Math.round((u.progress || 0) * 100) + "%";
-  const v = "Bezra Mic " + u.version;
+  bar.classList.toggle("ready", u.state === "ready");
+  const pct = Math.round((u.progress || 0) * 100);
+  const downloading = u.state === "downloading";
+  $("#update-progress").classList.toggle("hidden", !downloading);
+  $("#update-fill").style.width = pct + "%";
+  const pctEl = $("#update-pct");
+  pctEl.classList.toggle("hidden", !downloading);
+  pctEl.textContent = pct + "%";
   const t = {
-    checking: ["Procurando atualização…", "", ""],
-    available: [v + " disponível", u.inApp ? "Preparando o download…" : "Baixe a versão nova no site.", u.inApp ? "" : "Baixar"],
-    downloading: ["Baixando " + v, Math.round((u.progress || 0) * 100) + "% · você pode continuar usando o app", ""],
-    ready: [v + " pronto para instalar", "Leva poucos segundos. O app fecha, atualiza e abre de novo sozinho.", "Atualizar agora"],
-    installing: ["Instalando " + v + "…", "O app vai reabrir sozinho.", ""],
-    error: ["Falha na atualização", u.message || "", "Tentar de novo"],
-  }[u.state] || [v, "", "Atualizar"];
+    checking: ["Procurando atualização…", "", "", "spin"],
+    available: ["Nova versão disponível", u.inApp ? "Preparando o download…" : "Baixe a versão nova no site.", u.inApp ? "" : "Baixar", "download"],
+    downloading: ["Baixando a atualização", "Pode continuar usando o app normalmente.", "", "download"],
+    ready: ["Atualização pronta", "Leva poucos segundos: o app fecha, atualiza e abre de novo sozinho.", "Atualizar agora", "ready"],
+    error: ["Não deu para atualizar", u.message || "", "Tentar de novo", "error"],
+  }[u.state] || ["Nova versão disponível", "", "Atualizar", "download"];
   $("#update-title").textContent = t[0];
+  $("#update-ver").textContent = u.version && u.state !== "checking" ? "v" + String(u.version).replace(/^v/, "") : "";
   const sub = $("#update-sub");
   sub.textContent = t[1];
   sub.title = t[1];
+  const btn = $("#update-action");
   btn.textContent = t[2];
   btn.classList.toggle("hidden", !t[2]);
+  if (updIcon !== t[3]) { updIcon = t[3]; $("#update-icon").innerHTML = UPD_ICON[t[3]]; }
+}
+
+/** Depois que o app reabre já atualizado, avisa uma vez. */
+function announceUpdated() {
+  try {
+    const prev = localStorage.getItem("bzmic.lastVersion");
+    if (S && S.version) {
+      if (prev && prev !== S.version) toast(`Bezra Mic atualizado para a versão ${S.version}`, "ok");
+      localStorage.setItem("bzmic.lastVersion", S.version);
+    }
+  } catch (_) {}
 }
 
 function render() {
@@ -1116,6 +1146,7 @@ async function boot() {
   S = await api.invoke("get_state");
   lastStatus = S.conn.status;
   render();
+  announceUpdated();
   setTimeout(resizeCanvas, 50);
 }
 boot();
@@ -1249,7 +1280,8 @@ function createDemoBackend() {
         case "open_logs": break;
         case "forget_device": st.saved = st.saved.filter((d) => d.id !== a.id); break;
         case "install_update":
-          if (st.update && st.update.state === "error") {
+          if (st.update && st.update.state === "ready") st.update.state = "installing";
+          else if (st.update && st.update.state === "error") {
             st.update.state = "checking";
             setTimeout(() => { st.update.state = "error"; st.update.message = "Não consegui procurar a atualização. Verifique a conexão com a internet e tente de novo mais tarde."; emit("bzmic://state", JSON.parse(JSON.stringify(st))); }, 800);
           }

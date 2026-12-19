@@ -10,6 +10,14 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+## [1.3.6] - 2026-12-19
+
+### Melhorado
+- **Atualização do PC com visual novo**: a faixa de atualização ganhou ícone, versão em destaque e barra de progresso com porcentagem. Ao clicar em "Atualizar agora", aparece a tela "Atualizando o Bezra Mic" e o instalador roda escondido (sem a janela cinza do Windows); o app reabre sozinho e avisa que foi atualizado.
+
+### Alterado
+- Volta o logo original do Bezra Mic (PC e celular).
+
 ## [1.3.5] - 2026-12-19
 
 ### Corrigido
@@ -166,7 +174,8 @@ Versão de auditoria completa de segurança e qualidade.
 - Áudio PCM de 16 bits a 48 kHz sem compressão, jitter buffer adaptativo e anti-perda por redundância.
 - Pareamento por PIN de 6 dígitos com desafio-resposta HMAC-SHA256.
 
-[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.5...HEAD
+[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.6...HEAD
+[1.3.6]: https://github.com/Davibzf/BezraMic/compare/v1.3.5...v1.3.6
 [1.3.5]: https://github.com/Davibzf/BezraMic/compare/v1.3.4...v1.3.5
 [1.3.4]: https://github.com/Davibzf/BezraMic/compare/v1.3.3...v1.3.4
 [1.3.3]: https://github.com/Davibzf/BezraMic/compare/v1.3.2...v1.3.3

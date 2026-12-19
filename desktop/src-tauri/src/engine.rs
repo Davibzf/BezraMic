@@ -818,24 +818,30 @@ impl Engine {
         };
         match (state.as_deref(), file) {
             (Some("ready"), Some((path, sha256))) => {
+                // primeiro a tela "Atualizando o Bezra Mic" aparece; só depois o instalador
+                // (silencioso) começa e o app fecha. O instalador reabre o app ao terminar.
                 self.set_update(|u| u.state = "installing".into());
-                log::info!("instalando atualização: {}", path.display());
-                if let Err(e) = crate::updater::launch_installer(&path, &sha256) {
-                    log::warn!("atualização: {e}");
-                    self.inner.lock().update_file = None;
-                    self.set_update(|u| {
-                        u.state = "error".into();
-                        u.message = Some(e.clone());
-                    });
-                    return Err(e);
-                }
-                // o instalador precisa do app fechado; ele reabre o Bezra Mic ao terminar
-                if let Some(app) = self.app.clone() {
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_millis(400));
-                        crate::quit(&app);
-                    });
-                }
+                let me = self.app.as_ref().map(|a| (a.clone(), a.state::<Arc<Engine>>().inner().clone()));
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(1600));
+                    log::info!("instalando atualização: {}", path.display());
+                    let r = crate::updater::launch_installer(&path, &sha256);
+                    let Some((app, eng)) = me else { return };
+                    match r {
+                        Ok(()) => {
+                            thread::sleep(Duration::from_millis(400));
+                            crate::quit(&app);
+                        }
+                        Err(e) => {
+                            log::warn!("atualização: {e}");
+                            eng.inner.lock().update_file = None;
+                            eng.set_update(|u| {
+                                u.state = "error".into();
+                                u.message = Some(e);
+                            });
+                        }
+                    }
+                });
                 Ok(())
             }
             (Some("error"), _) => {

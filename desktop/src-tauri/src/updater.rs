@@ -285,15 +285,16 @@ fn open_verified(path: &Path, sha256: &str) -> Result<File, String> {
     Ok(file)
 }
 
-/// Executa o instalador em modo passivo (só a barra de progresso), por cima da versão atual,
-/// e reabre o app ao terminar. Quem chama deve fechar o app logo em seguida.
+/// Executa o instalador em modo silencioso (sem a janela cinza do NSIS: quem mostra o progresso
+/// é a tela "Atualizando" do próprio app), por cima da versão atual, e reabre o app ao terminar
+/// (`/R`). Quem chama deve fechar o app logo em seguida.
 #[cfg(windows)]
 pub fn launch_installer(path: &Path, sha256: &str) -> Result<(), String> {
     // o handle fica aberto até o processo começar: ninguém troca o arquivo entre a
     // conferência e a execução
     let _lock = open_verified(path, sha256)?;
     std::process::Command::new(path)
-        .args(["/P", "/R", "/UPDATE"])
+        .args(["/S", "/R", "/UPDATE"])
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("não consegui abrir o instalador: {e}"))
