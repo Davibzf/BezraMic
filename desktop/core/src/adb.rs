@@ -310,7 +310,17 @@ mod tests {
         std::fs::write(&exe, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display())).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let adb = Adb::with_exe(exe);
-        assert_eq!(adb.forward_media("R5CT1234ABC"), Ok(true));
+        // outra thread de teste pode fazer fork enquanto o script ainda está aberto para escrita
+        // (ETXTBSY, "Text file busy"): só no teste, então tenta de novo
+        let mut first = adb.forward_media("R5CT1234ABC");
+        for _ in 0..50 {
+            if !matches!(&first, Err(e) if e.contains("Text file busy")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            first = adb.forward_media("R5CT1234ABC");
+        }
+        assert_eq!(first, Ok(true));
         adb.remove_media_forwards("R5CT1234ABC");
         assert!(adb.forward_media("-H").is_err());
         let got = std::fs::read_to_string(&log).unwrap();
