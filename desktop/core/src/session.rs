@@ -985,13 +985,19 @@ mod tests {
         let frame = vec![0u8; fb];
         let mut pkt = 7u32.to_le_bytes().to_vec();
         build_audio(&mut pkt, 1, Some(&frame), None);
-        tx_sock.send_to(&pkt, to).unwrap();
-        let dl = Instant::now() + Duration::from_secs(2);
+        // o lixo pode encher o buffer do kernel e o próprio kernel descartar o pacote válido
+        // (acontece no CI): reenvia até ele passar; o que se testa é o laço não travar no lixo
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut last_send = Instant::now() - Duration::from_secs(1);
         while net.packets.load(Relaxed) == 0 {
             assert!(Instant::now() < dl, "pacote válido não chegou");
+            if last_send.elapsed() >= Duration::from_millis(100) {
+                tx_sock.send_to(&pkt, to).unwrap();
+                last_send = Instant::now();
+            }
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(net.packets.load(Relaxed), 1);
+        assert!(net.packets.load(Relaxed) >= 1);
         stop.store(true, Relaxed);
         h.join().unwrap();
     }
