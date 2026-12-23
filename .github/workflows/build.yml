@@ -27,7 +27,7 @@ env:
   LINUX_BUILD_DEPS: >-
     libasound2-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev
     libwayland-dev libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev
-    libegl1-mesa-dev libgl1-mesa-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+    libegl1-mesa-dev libgl1-mesa-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev nasm
 
 concurrency:
   group: build-${{ github.ref }}
@@ -247,6 +247,11 @@ jobs:
       - name: Câmera virtual (DLL da Bezra Cam)
         shell: pwsh
         run: ./desktop/vcam/ci/build-dll.ps1
+      - name: NASM (sem ele o decodificador H.264 é compilado sem assembly, ~1,8x mais lento)
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - name: Build
         working-directory: desktop
         run: cargo build --release -p bezra-mic
@@ -378,6 +383,8 @@ jobs:
         with:
           workspaces: desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: NASM (assembly do decodificador H.264 no Intel)
+        run: brew install nasm
       - name: Build (Intel e Apple Silicon)
         working-directory: desktop
         run: |
