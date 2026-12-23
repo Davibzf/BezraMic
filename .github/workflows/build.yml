@@ -255,6 +255,24 @@ jobs:
       - name: Build
         working-directory: desktop
         run: cargo build --release -p bezra-mic
+      - name: App abre no Windows (interface nativa, 15 s aberto, memória)
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'br.com.bezratech.mic\logs\bezra-mic.log'
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath desktop/target/release/bezra-mic.exe -PassThru
+          Start-Sleep -Seconds 15
+          $p.Refresh()
+          if ($p.HasExited) {
+            if (Test-Path $log) { Get-Content $log -Tail 40 }
+            Write-Output "::error::o app fechou sozinho (código $($p.ExitCode))"; exit 1
+          }
+          $mb = [math]::Round($p.WorkingSet64 / 1MB, 1)
+          $cpu = [math]::Round($p.TotalProcessorTime.TotalSeconds, 2)
+          Write-Output "::notice::App aberto há 15 s: $mb MB de memória (working set), $cpu s de CPU"
+          if (Test-Path $log) { Get-Content $log -Tail 20 } else { Write-Output "::warning::sem log em $log" }
+          if (-not (Select-String -Path $log -Pattern 'iniciado' -Quiet)) { Write-Output "::error::log sem 'iniciado'"; exit 1 }
+          Stop-Process -Id $p.Id -Force
       - name: Instalador (NSIS, nome fixo dos links do site)
         shell: pwsh
         # Só o instalador NSIS por usuário é publicado (desktop/packaging/windows/installer.nsi):
