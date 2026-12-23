@@ -1,0 +1,517 @@
+// Janelas sobre a tela: PIN do pareamento, Preferências e "Atualizando o Bezra Mic".
+
+import { T } from "theme.slint";
+import { Icon } from "icons.slint";
+import { S, A } from "state.slint";
+import { Btn, Eyebrow, IconBtn, Pref } from "widgets.slint";
+
+// fundo escurecido; clicar fora fecha
+component Backdrop inherits Rectangle {
+    // sem desfoque (backdrop-filter) no renderizador por software: um pouco mais escuro
+    in property <color> shade: #0A0A09C2;
+    callback dismiss();
+    background: root.shade;
+    TouchArea {
+        clicked => {
+            root.dismiss();
+        }
+    }
+}
+
+component ModalCard inherits Rectangle {
+    background: T.modal-card;
+    border-width: 1px;
+    border-color: T.border;
+    border-radius: T.r-xl;
+    drop-shadow-blur: 60px;
+    drop-shadow-offset-y: 24px;
+    drop-shadow-color: T.shadow;
+    // o card não deixa o clique chegar ao fundo
+    TouchArea { }
+}
+
+export component PinModal inherits Rectangle {
+    property <string> digits;
+    property <bool> shake;
+    function submit() {
+        if (root.digits.character-count != 6) {
+            root.shake = true;
+            shake-t.running = true;
+            return;
+        }
+        A.pin-submit(root.digits);
+    }
+    changed visible => {
+        if (self.visible) {
+            root.digits = "";
+            box.focus();
+        }
+    }
+    init => {
+        root.digits = "";
+        box.focus();
+    }
+
+    Backdrop {
+        dismiss => {
+            A.pin-cancel();
+        }
+    }
+    ModalCard {
+        width: min(420px, root.width - 40px);
+        height: lay.preferred-height;
+        lay := VerticalLayout {
+            padding: 26px;
+            spacing: 0;
+            Eyebrow {
+                text: "PAREAMENTO";
+                index: true;
+            }
+            Text {
+                text: "Digite o PIN do celular";
+                font-family: T.font-display;
+                font-size: 24px;
+                font-weight: 600;
+                letter-spacing: -0.7px;
+                color: T.text;
+                height: 44px;
+                vertical-alignment: center;
+            }
+            Text {
+                text: S.pin-desc;
+                font-size: 13.5px;
+                color: T.muted;
+                wrap: word-wrap;
+            }
+            // seis caixas; os dígitos vão para uma caixa de texto invisível (colar funciona)
+            HorizontalLayout {
+                padding-top: 22px;
+                padding-bottom: 22px;
+                spacing: 8px;
+                alignment: center;
+                // tremida de PIN incompleto
+                padding-left: 6px + (root.shake ? (mod(shake-t.ticks, 2) == 0 ? -6px : 6px) : 0);
+                padding-right: 6px - (root.shake ? (mod(shake-t.ticks, 2) == 0 ? -6px : 6px) : 0);
+                for i in 6: HorizontalLayout {
+                    spacing: 8px;
+                    if i == 3: Rectangle {
+                        width: 10px;
+                        Rectangle {
+                            height: 2px;
+                            background: T.border-strong;
+                        }
+                    }
+                    Rectangle {
+                        width: 48px;
+                        height: 58px;
+                        border-radius: T.r-md;
+                        background: T.input;
+                        border-width: 1px;
+                        property <bool> here: box.has-focus && (i == root.digits.character-count || (i == 5 && root.digits.character-count == 6));
+                        border-color: self.here ? T.coral-500 : T.border-strong;
+                        Rectangle {
+                            x: -3px;
+                            y: -3px;
+                            width: parent.width + 6px;
+                            height: parent.height + 6px;
+                            border-radius: T.r-md + 3px;
+                            border-width: parent.here ? 3px : 0;
+                            border-color: #CC785C2E;
+                        }
+                        Text {
+                            text: A.char-at(root.digits, i);
+                            font-family: T.font-mono;
+                            font-size: 24px;
+                            color: T.text;
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                Btn {
+                    kind: "ghost";
+                    text: "Cancelar";
+                    clicked => {
+                        A.pin-cancel();
+                    }
+                }
+                Btn {
+                    text: "Conectar";
+                    icon: "arrow";
+                    clicked => {
+                        root.submit();
+                    }
+                }
+            }
+        }
+        box := TextInput {
+            width: 1px;
+            height: 1px;
+            opacity: 0;
+            single-line: true;
+            input-type: number;
+            text: root.digits;
+            edited => {
+                root.digits = A.digits(self.text, 6);
+                self.text = root.digits;
+                if (root.digits.character-count == 6) {
+                    root.submit();
+                }
+            }
+            accepted => {
+                root.submit();
+            }
+            key-pressed(e) => {
+                if (e.text == Key.Escape) {
+                    A.pin-cancel();
+                    return accept;
+                }
+                reject
+            }
+        }
+        TouchArea {
+            // clicar nas caixas devolve o foco à caixa invisível
+            width: parent.width;
+            height: 140px;
+            y: 90px;
+            clicked => {
+                box.focus();
+            }
+        }
+    }
+    shake-t := Timer {
+        property <int> ticks;
+        interval: 45ms;
+        running: false;
+        triggered => {
+            self.ticks += 1;
+            if (self.ticks >= 8) {
+                self.ticks = 0;
+                self.running = false;
+                root.shake = false;
+            }
+        }
+    }
+}
+
+export component SettingsModal inherits Rectangle {
+    callback close();
+    Backdrop {
+        dismiss => {
+            root.close();
+        }
+    }
+    ModalCard {
+        width: min(560px, root.width - 40px);
+        height: lay.preferred-height;
+        lay := VerticalLayout {
+            padding: 26px;
+            spacing: 0;
+            HorizontalLayout {
+                VerticalLayout {
+                    Eyebrow {
+                        text: "AJUSTES";
+                        index: true;
+                    }
+                    Text {
+                        text: "Preferências";
+                        font-family: T.font-display;
+                        font-size: 24px;
+                        font-weight: 600;
+                        letter-spacing: -0.7px;
+                        color: T.text;
+                        height: 44px;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle { }
+                VerticalLayout {
+                    alignment: start;
+                    IconBtn {
+                        icon: "x";
+                        label: "Fechar";
+                        clicked => {
+                            root.close();
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 16px;
+            }
+            Rectangle {
+                height: 1px;
+                background: T.dark ? T.border-strong : T.text;
+            }
+            Pref {
+                title: "Reconectar sozinho";
+                sub: "Se o Wi-Fi oscilar ou o cabo soltar, volta a conectar automaticamente.";
+                checked: S.auto-reconnect;
+                toggled(v) => {
+                    A.set-pref("autoReconnect", v);
+                }
+            }
+            Pref {
+                title: "Conectar ao abrir";
+                sub: "Conecta ao último celular pareado assim que ele aparecer.";
+                checked: S.connect-on-start;
+                toggled(v) => {
+                    A.set-pref("connectOnStart", v);
+                }
+            }
+            Pref {
+                title: "Iniciar minimizado";
+                sub: "Abre direto na bandeja do sistema.";
+                checked: S.start-minimized;
+                toggled(v) => {
+                    A.set-pref("startMinimized", v);
+                }
+            }
+            Pref {
+                title: "Fechar para a bandeja";
+                sub: "O X esconde a janela e o microfone continua funcionando.";
+                checked: S.close-to-tray;
+                toggled(v) => {
+                    A.set-pref("closeToTray", v);
+                }
+            }
+            Rectangle {
+                min-height: sc.preferred-height;
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: T.border;
+                }
+                sc := HorizontalLayout {
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    spacing: 18px;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: "Atalho de mudo";
+                            color: T.text;
+                            font-weight: 500;
+                        }
+                        Text {
+                            text: "Funciona em qualquer app, mesmo com a janela escondida.";
+                            color: T.muted;
+                            font-size: 12.5px;
+                            wrap: word-wrap;
+                        }
+                        if S.shortcut-warn != "": Text {
+                            text: S.shortcut-warn;
+                            color: T.warning;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            border-radius: T.r-sm;
+                            background: T.input;
+                            border-width: 1px;
+                            border-color: T.border-strong;
+                            height: 30px;
+                            width: kbd.preferred-width + 20px;
+                            kbd := Text {
+                                text: S.shortcut;
+                                font-family: T.font-mono;
+                                font-size: 12px;
+                                color: T.text;
+                            }
+                        }
+                    }
+                }
+            }
+            // sobre
+            HorizontalLayout {
+                padding-top: 20px;
+                spacing: 14px;
+                Image {
+                    source: T.dark ? @image-url("img/logo-on-dark.png") : @image-url("img/logo-on-light.png");
+                    height: 26px;
+                    width: 95px;
+                    image-fit: contain;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: S.about;
+                    font-family: T.font-mono;
+                    font-size: 12px;
+                    color: T.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            HorizontalLayout {
+                padding-top: 14px;
+                spacing: 8px;
+                alignment: start;
+                Btn {
+                    kind: "ghost";
+                    sm: true;
+                    text: "bezratech.com.br";
+                    ext: true;
+                    clicked => {
+                        A.open-site();
+                    }
+                }
+                Btn {
+                    kind: "ghost";
+                    sm: true;
+                    text: "Abrir logs";
+                    clicked => {
+                        A.open-logs();
+                    }
+                }
+                Btn {
+                    kind: "danger";
+                    sm: true;
+                    text: "Sair do app";
+                    clicked => {
+                        A.quit();
+                    }
+                }
+            }
+            // crédito da licença royalty-free do Slint
+            HorizontalLayout {
+                padding-top: 14px;
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: "Feito com";
+                    font-size: 12px;
+                    color: T.subtle;
+                }
+                Text {
+                    text: "Slint ↗";
+                    font-size: 12px;
+                    color: T.accent-text;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            A.open-slint();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// tela cheia enquanto o instalador (silencioso) troca os arquivos
+export component UpdateOverlay inherits Rectangle {
+    Backdrop {
+        // sem desfoque no renderizador por software: fundo bem mais escuro no lugar
+        shade: #0A0A09F2;
+    }
+    Rectangle {
+        width: min(380px, root.width - 48px);
+        height: lay.preferred-height;
+        border-radius: T.r-xl;
+        border-width: 1px;
+        border-color: T.border-strong;
+        background: @linear-gradient(180deg, T.card-2 0%, T.card 100%);
+        drop-shadow-blur: 60px;
+        drop-shadow-offset-y: 24px;
+        drop-shadow-color: T.shadow;
+        lay := VerticalLayout {
+            padding-top: 34px;
+            padding-bottom: 28px;
+            padding-left: 30px;
+            padding-right: 30px;
+            spacing: 0;
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                padding-bottom: 18px;
+                Rectangle {
+                    width: 76px;
+                    height: 76px;
+                    // anel girando (coral em cima e à direita)
+                    Path {
+                        width: 76px;
+                        height: 76px;
+                        viewbox-width: 76;
+                        viewbox-height: 76;
+                        stroke: T.coral-500;
+                        stroke-width: 2px;
+                        stroke-line-cap: round;
+                        fill: transparent;
+                        // arco de 90° (topo → direita), girado pelo tempo
+                        property <angle> a: 360deg * T.saw(1.1);
+                        commands: "M " + (38 + 37 * sin(self.a)) + " " + (38 - 37 * cos(self.a)) + " A 37 37 0 0 1 " + (38 + 37 * sin(self.a + 90deg)) + " " + (38 - 37 * cos(self.a + 90deg));
+                    }
+                    Path {
+                        width: 76px;
+                        height: 76px;
+                        viewbox-width: 76;
+                        viewbox-height: 76;
+                        stroke: #CC785C59;
+                        stroke-width: 2px;
+                        stroke-line-cap: round;
+                        fill: transparent;
+                        property <angle> a: 360deg * T.saw(1.1) + 90deg;
+                        commands: "M " + (38 + 37 * sin(self.a)) + " " + (38 - 37 * cos(self.a)) + " A 37 37 0 0 1 " + (38 + 37 * sin(self.a + 90deg)) + " " + (38 - 37 * cos(self.a + 90deg));
+                    }
+                    Image {
+                        source: @image-url("img/symbol.png");
+                        width: 56px;
+                        height: 56px;
+                        image-fit: contain;
+                    }
+                }
+            }
+            Text {
+                text: "Atualizando o Bezra Mic";
+                font-family: T.font-display;
+                font-size: 19px;
+                font-weight: 600;
+                color: T.text;
+                horizontal-alignment: center;
+            }
+            if S.uo-ver != "": Text {
+                text: S.uo-ver;
+                font-family: T.font-mono;
+                font-size: 12.5px;
+                color: T.accent-text;
+                horizontal-alignment: center;
+                height: 6px + 18px + 18px;
+                vertical-alignment: center;
+            }
+            if S.uo-ver == "": Rectangle {
+                height: 18px;
+            }
+            // barra indeterminada
+            Rectangle {
+                height: 5px;
+                border-radius: 2.5px;
+                background: T.wash;
+                clip: true;
+                Rectangle {
+                    x: -0.4 * parent.width + 1.4 * parent.width * T.saw(1.3);
+                    width: parent.width * 0.4;
+                    border-radius: 2.5px;
+                    background: @linear-gradient(90deg, #CC785C00 0%, T.coral-500 35%, T.coral-400 65%, #D98A6F00 100%);
+                }
+            }
+            Text {
+                text: "Leva poucos segundos e o app abre de novo sozinho.\nNão precisa fazer nada.";
+                font-size: 12.5px;
+                color: T.muted;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                height: self.preferred-height + 16px;
+                vertical-alignment: bottom;
+            }
+        }
+    }
+    // nada embaixo responde enquanto atualiza
+    TouchArea { }
+}

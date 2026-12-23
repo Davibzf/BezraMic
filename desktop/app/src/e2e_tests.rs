@@ -1,6 +1,7 @@
 //! Ponta a ponta: o motor do app (sem janela) contra o celular simulado com câmera sintética.
 //! Troca de modo (áudio → áudio+câmera → só câmera → áudio), troca de câmera e de resolução,
-//! quadros no hub com latência plausível, mensagens da prévia (H.264 e JPEG) e câmera virtual.
+//! quadros no hub com latência plausível, prévia (quadros já reduzidos ao tamanho da tela) e
+//! câmera virtual.
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -8,10 +9,9 @@ use std::time::{Duration, Instant};
 
 use bezra_mic_core::sim::{FakePhone, SimConfig};
 use parking_lot::Mutex;
-use tauri::ipc::{Channel, InvokeResponseBody};
 
 use crate::engine::{Engine, Snapshot};
-use crate::preview::{HEADER, MSG_CONFIG, MSG_H264, MSG_JPEG};
+use crate::preview::{FrameSink, PreviewFrame, PreviewSize};
 
 fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(secs);
@@ -32,17 +32,22 @@ fn wait_snap(e: &Engine, what: &str, secs: u64, mut f: impl FnMut(&Snapshot) -> 
     last.unwrap()
 }
 
-/// Mensagens recebidas pela "interface": (tipo, bytes).
-type Msgs = Arc<Mutex<Vec<(u8, Vec<u8>)>>>;
+/// Quadros recebidos pela "interface": (largura, altura, espelhado).
+type Frames = Arc<Mutex<Vec<(u32, u32, bool)>>>;
 
-fn channel(msgs: &Msgs) -> Channel<InvokeResponseBody> {
-    let m = msgs.clone();
-    Channel::new(move |b| {
-        if let InvokeResponseBody::Raw(v) = b {
-            m.lock().push((v[0], v));
-        }
-        Ok(())
+fn sink(frames: &Frames) -> FrameSink {
+    let f = frames.clone();
+    Arc::new(move |p: PreviewFrame| {
+        assert_eq!(p.rgba.width(), p.width);
+        assert_eq!(p.rgba.height(), p.height);
+        f.lock().push((p.width, p.height, p.mirrored));
+        true
     })
+}
+
+/// Área da prévia de 640×360 pixels na tela.
+fn area() -> Arc<PreviewSize> {
+    PreviewSize::new(640, 360)
 }
 
 fn delivered(e: &Engine) -> u64 {
@@ -68,9 +73,9 @@ fn engine_camera_end_to_end() {
     assert!(phone.frames_sent.load(Relaxed) > audio0 + 20, "áudio correndo");
     assert_eq!(delivered(&e), 0);
 
-    // prévia H.264 já ligada antes do vídeo: recebe config + quadro-chave quando o vídeo começar
-    let h264: Msgs = Default::default();
-    e.start_preview(channel(&h264), "h264", 640, 20).unwrap();
+    // prévia já ligada antes do vídeo: recebe quadros quando o vídeo começar
+    let shown: Frames = Default::default();
+    e.start_preview(sink(&shown), area(), 20).unwrap();
 
     // 2) áudio + câmera
     e.set_media_mode("both").unwrap();
@@ -86,18 +91,9 @@ fn engine_camera_end_to_end() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(phone.frames_sent.load(Relaxed) > a + 10, "áudio continua junto com o vídeo");
 
-    // a prévia recebeu config (avcC) e um quadro-chave AVCC
-    wait("mensagens da prévia", 5, || h264.lock().iter().filter(|m| m.0 == MSG_H264).count() >= 10);
-    {
-        let m = h264.lock();
-        let first = &m[0];
-        assert_eq!(first.0, MSG_CONFIG, "config primeiro");
-        assert_eq!(first.1[HEADER], 1, "avcC versão 1");
-        let key = m.iter().find(|x| x.0 == MSG_H264).unwrap();
-        assert_eq!(key.1[1] & 1, 1, "primeiro quadro é chave");
-        let n = u32::from_be_bytes(key.1[HEADER..HEADER + 4].try_into().unwrap()) as usize;
-        assert!(n > 0 && HEADER + 4 + n <= key.1.len(), "AVCC com tamanho válido");
-    }
+    // a prévia recebeu quadros já no tamanho da área (720p → 640×360), sem espelho (traseira)
+    wait("quadros da prévia", 5, || shown.lock().len() >= 5);
+    assert!(shown.lock().iter().all(|f| *f == (640, 360, false)), "{:?}", shown.lock().first());
 
     // 3) só câmera
     e.set_media_mode("camera").unwrap();
@@ -119,22 +115,16 @@ fn engine_camera_end_to_end() {
     // preferência lembrada para este celular
     assert_eq!(e.settings().camera_by_device.values().next().map(String::as_str), Some("1"));
 
-    // 5) prévia JPEG (reserva) e câmera virtual (sem v4l2loopback aqui: tenta e explica)
-    let jpeg: Msgs = Default::default();
-    e.start_preview(channel(&jpeg), "jpeg", 640, 15).unwrap();
-    wait("JPEG", 5, || jpeg.lock().len() >= 3);
-    {
-        let m = jpeg.lock();
-        assert!(m.iter().all(|x| x.0 == MSG_JPEG));
-        let w = u16::from_le_bytes([m[0].1[4], m[0].1[5]]);
-        assert_eq!(w, 640);
-        assert_eq!(&m[0].1[HEADER..HEADER + 2], &[0xFF, 0xD8]);
-        assert_eq!(m[0].1[1] & 1, 1, "frontal: espelho do celular informado");
-    }
-    let n_jpeg = jpeg.lock().len();
+    // 5) prévia de novo (frontal 480p: 4:3 cabe como 480×360, espelhada como o celular manda)
+    //    e câmera virtual (sem v4l2loopback aqui: tenta e explica)
+    let front: Frames = Default::default();
+    e.start_preview(sink(&front), area(), 15).unwrap();
+    wait("prévia da frontal", 5, || front.lock().len() >= 3);
+    assert!(front.lock().iter().all(|f| *f == (480, 360, true)), "{:?}", front.lock().first());
+    let n = front.lock().len();
     e.stop_preview();
     std::thread::sleep(Duration::from_millis(300));
-    assert!(jpeg.lock().len() <= n_jpeg + 1, "prévia parada não manda mais nada");
+    assert!(front.lock().len() <= n + 1, "prévia parada não manda mais nada");
 
     e.set_vcam(true, None).unwrap();
     wait_snap(&e, "estado da câmera virtual", 5, |s| s.video.vcam.state.running || s.video.vcam.state.error.is_some());
@@ -148,8 +138,8 @@ fn engine_camera_end_to_end() {
     let d0 = delivered(&e);
     std::thread::sleep(Duration::from_millis(600));
     assert!(delivered(&e) <= d0 + 1, "sem decodificar com ninguém vendo");
-    let jpeg2: Msgs = Default::default();
-    e.start_preview(channel(&jpeg2), "jpeg", 640, 15).unwrap();
+    let again: Frames = Default::default();
+    e.start_preview(sink(&again), area(), 15).unwrap();
     wait("decodificação de volta", 6, || delivered(&e) >= d0 + 10);
     e.stop_preview();
 
@@ -193,33 +183,6 @@ fn old_phone_keeps_audio() {
     let a = phone.frames_sent.load(Relaxed);
     std::thread::sleep(Duration::from_millis(400));
     assert!(phone.frames_sent.load(Relaxed) > a + 20, "áudio continua");
-    e.shutdown();
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Grava as mensagens da prévia H.264 (para testar o WebCodecs da interface no Chromium):
-/// `BZMIC_DUMP=/caminho.bin BZMIC_ROTATION=90 cargo test -p bezra-mic dump_h264 -- --ignored`.
-/// Formato: `[u32 LE tamanho][mensagem]...`.
-#[test]
-#[ignore]
-fn dump_h264_preview() {
-    let path = std::env::var("BZMIC_DUMP").expect("BZMIC_DUMP");
-    let rotation = std::env::var("BZMIC_ROTATION").ok().and_then(|r| r.parse().ok()).unwrap_or(0);
-    let phone = FakePhone::start(SimConfig { rotation, ..Default::default() }).unwrap();
-    let dir = std::env::temp_dir().join(format!("bzmic-dump-{}", std::process::id()));
-    let e = Engine::new_headless(dir.clone());
-    *e.video_port.lock() = Some(phone.video_addr.port());
-    e.set_media_mode("camera").unwrap();
-    e.connect_wifi(&format!("127.0.0.1:{}", phone.addr.port()), Some("123456".into()), None).unwrap();
-    let msgs: Msgs = Default::default();
-    e.start_preview(channel(&msgs), "h264", 640, 20).unwrap();
-    wait("90 quadros", 15, || msgs.lock().iter().filter(|m| m.0 == MSG_H264).count() >= 90);
-    let mut out = Vec::new();
-    for (_, m) in msgs.lock().iter() {
-        out.extend_from_slice(&(m.len() as u32).to_le_bytes());
-        out.extend_from_slice(m);
-    }
-    std::fs::write(&path, out).unwrap();
     e.shutdown();
     let _ = std::fs::remove_dir_all(dir);
 }

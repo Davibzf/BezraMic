@@ -1,0 +1,491 @@
+// Coluna da esquerda: 01 · Conexão (Wi-Fi e cabo USB) e 02 · Pareados.
+
+import { T } from "theme.slint";
+import { Icon } from "icons.slint";
+import { S, A, Device, SegOpt } from "state.slint";
+import { Btn, Card, Eyebrow, FieldLabel, Hint, IconBtn, Input, Seg } from "widgets.slint";
+
+component DeviceRow inherits Rectangle {
+    in property <Device> d;
+    in property <string> icon: "phone";
+    callback connect();
+    height: 60px;
+    border-radius: T.r-md;
+    background: T.input;
+    border-width: 1px;
+    border-color: d.current ? #CC785C8C : ta.has-hover ? T.border-strong : T.border;
+    ta := TouchArea { }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        alignment: stretch;
+        Rectangle {
+            width: 36px;
+            height: 36px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: #CC785C1F;
+            Icon {
+                name: root.icon;
+                color: T.accent-text;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: d.name;
+                color: T.text;
+                font-weight: 500;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text {
+                    text: d.meta;
+                    font-family: T.font-mono;
+                    font-size: 12px;
+                    color: T.muted;
+                    overflow: elide;
+                }
+                if d.tag != "": Text {
+                    text: d.tag;
+                    font-size: 12px;
+                    color: d.tag-warn ? T.warning : T.accent-text;
+                    overflow: elide;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Btn {
+                sm: true;
+                kind: d.primary ? "primary" : "ghost";
+                pressed-look: d.primary;
+                text: d.label;
+                icon: d.arrow ? "arrow" : "";
+                enabled: d.enabled && !S.connect-busy;
+                clicked => {
+                    root.connect();
+                }
+            }
+        }
+    }
+}
+
+// anéis do radar (pulsando) com o ícone no meio
+component Radar inherits Rectangle {
+    in property <string> icon;
+    in property <bool> still;
+    width: 52px;
+    height: 52px;
+    border-radius: 26px;
+    background: still ? #CC785C1A : transparent;
+    for k in (still ? 0 : 2): Rectangle {
+        property <float> f: mod(T.saw(2.4) + k * 0.5, 1);
+        property <float> sc: 0.45 + 0.7 * f;
+        width: parent.width * self.sc;
+        height: parent.height * self.sc;
+        border-radius: self.width / 2;
+        border-width: 1px;
+        border-color: T.coral-500.with-alpha(0.9 * (1 - self.f));
+    }
+    Icon {
+        name: root.icon;
+        size: 22px;
+        color: T.accent-text;
+    }
+}
+
+component Divider inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 12px;
+    Rectangle {
+        horizontal-stretch: 1;
+        Rectangle {
+            height: 1px;
+            background: T.border;
+        }
+    }
+    Text {
+        text: root.text;
+        font-size: 12px;
+        color: T.subtle;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        horizontal-stretch: 1;
+        Rectangle {
+            height: 1px;
+            background: T.border;
+        }
+    }
+}
+
+component Step inherits HorizontalLayout {
+    in property <string> n;
+    in property <styled-text> md;
+    spacing: 11px;
+    Rectangle {
+        width: 22px;
+        height: 22px;
+        y: 0;
+        border-radius: 11px;
+        border-width: 1px;
+        border-color: #CC785C66;
+        Text {
+            text: root.n;
+            font-family: T.font-mono;
+            font-size: 11px;
+            color: T.accent-text;
+        }
+    }
+    StyledText {
+        horizontal-stretch: 1;
+        text: root.md;
+        default-font-size: 13px;
+        default-color: T.text-body;
+    }
+}
+
+export component ConnectionColumn inherits VerticalLayout {
+    spacing: 18px;
+    in-out property <string> manual-ip;
+    in-out property <string> manual-pin;
+
+    Card {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 0;
+            // cabeçalho com as abas
+            HorizontalLayout {
+                spacing: 12px;
+                padding-bottom: 14px;
+                Eyebrow {
+                    text: "01 · CONEXÃO";
+                    index: true;
+                }
+                Rectangle { }
+                Seg {
+                    options: [
+                        { value: "wifi", label: "Wi-Fi", icon: "wifi", enabled: true },
+                        { value: "usb", label: "Cabo USB", icon: "usb", enabled: true },
+                    ];
+                    value: S.tab;
+                    changed(v) => {
+                        S.tab = v;
+                        A.tab-changed(v);
+                    }
+                }
+            }
+
+            if S.tab == "wifi": VerticalLayout {
+                spacing: 0;
+                HorizontalLayout {
+                    padding-bottom: 10px;
+                    Text {
+                        text: "Celulares na rede";
+                        font-family: T.font-display;
+                        font-size: 14px;
+                        font-weight: 600;
+                        letter-spacing: -0.2px;
+                        color: T.text;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { }
+                    HorizontalLayout {
+                        spacing: 7px;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 3.5px;
+                            background: T.coral-500.with-alpha(1 - 0.65 * T.wave(1.6));
+                        }
+                        Text {
+                            text: "procurando";
+                            font-size: 12px;
+                            color: T.muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 8px;
+                    for d in S.discovered: DeviceRow {
+                        d: d;
+                        connect => {
+                            A.connect-wifi(d.key);
+                        }
+                    }
+                }
+                if S.discovered.length == 0: HorizontalLayout {
+                    padding-top: 12px;
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    padding-bottom: 4px;
+                    spacing: 14px;
+                    Radar {
+                        icon: "phone";
+                        y: (parent.height - self.height) / 2;
+                    }
+                    StyledText {
+                        horizontal-stretch: 1;
+                        text: @markdown("Abra o **Bezra Mic** no celular e toque em **Ativar**.\nEle aparece aqui sozinho quando estiver na mesma rede.");
+                        default-font-size: 13px;
+                        default-color: T.muted;
+                    }
+                }
+                Divider {
+                    padding-top: 18px;
+                    padding-bottom: 14px;
+                    text: "ou digite o que aparece no celular";
+                }
+                VerticalLayout {
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            spacing: 6px;
+                            FieldLabel {
+                                text: "IP do celular";
+                            }
+                            ip := Input {
+                                mono: true;
+                                placeholder: "192.168.0.12";
+                                text <=> root.manual-ip;
+                                accepted => {
+                                    A.connect-manual(root.manual-ip, root.manual-pin);
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            width: 104px;
+                            FieldLabel {
+                                text: "PIN";
+                            }
+                            Input {
+                                mono: true;
+                                centered: true;
+                                spacing: 2.5px;
+                                placeholder: "000000";
+                                text <=> root.manual-pin;
+                                edited(t) => {
+                                    let d = A.digits(t, 6);
+                                    if (d != t) {
+                                        self.text = d;
+                                    }
+                                }
+                                accepted => {
+                                    A.connect-manual(root.manual-ip, root.manual-pin);
+                                }
+                            }
+                        }
+                    }
+                    Btn {
+                        text: "Conectar";
+                        icon: "arrow";
+                        enabled: !S.connect-busy;
+                        clicked => {
+                            A.connect-manual(root.manual-ip, root.manual-pin);
+                        }
+                    }
+                }
+            }
+
+            if S.tab == "usb": VerticalLayout {
+                spacing: 0;
+                HorizontalLayout {
+                    padding-bottom: 10px;
+                    Text {
+                        text: "Celulares no cabo";
+                        font-family: T.font-display;
+                        font-size: 14px;
+                        font-weight: 600;
+                        letter-spacing: -0.2px;
+                        color: T.text;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    Btn {
+                        horizontal-stretch: 0;
+                        kind: "ghost";
+                        sm: true;
+                        lead-icon: "refresh";
+                        text: "Atualizar";
+                        clicked => {
+                            A.refresh-usb();
+                        }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 8px;
+                    for d in S.usb: DeviceRow {
+                        d: d;
+                        icon: "usb";
+                        connect => {
+                            A.connect-usb(d.key);
+                        }
+                    }
+                }
+                if S.usb.length == 0: HorizontalLayout {
+                    padding-top: 12px;
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    padding-bottom: 4px;
+                    spacing: 14px;
+                    Radar {
+                        icon: "usb";
+                        still: true;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: S.adb-missing ? "ADB não encontrado. " : S.usb-empty-text;
+                            font-size: 13px;
+                            color: T.muted;
+                            wrap: word-wrap;
+                        }
+                        if S.adb-missing: Text {
+                            text: "Baixar Platform-Tools ↗";
+                            font-size: 13px;
+                            color: T.accent-text;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    A.open-platform-tools();
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 16px;
+                }
+                Rectangle {
+                    height: 1px;
+                    background: T.border;
+                }
+                VerticalLayout {
+                    padding-top: 14px;
+                    spacing: 10px;
+                    Step {
+                        n: "1";
+                        md: @markdown("No celular, ative **Opções do desenvolvedor → Depuração USB** <font color=\"#8E8B82\">(toque 7× em “Número da versão” para liberar).</font>");
+                    }
+                    Step {
+                        n: "2";
+                        md: @markdown("Conecte o cabo e toque em **Permitir** na janela que aparecer no celular.");
+                    }
+                    Step {
+                        n: "3";
+                        md: @markdown("Toque em **Ativar** no app do celular e clique em **Conectar** aqui.");
+                    }
+                }
+                VerticalLayout {
+                    padding-top: 12px;
+                    StyledText {
+                        text: @markdown("Sem depuração? Ative a **Ancoragem USB** no celular: o cabo vira uma rede e ele aparece na aba Wi-Fi.");
+                        default-font-size: 12.5px;
+                        default-color: T.muted;
+                    }
+                }
+            }
+        }
+    }
+
+    Card {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 0;
+            HorizontalLayout {
+                padding-bottom: 14px;
+                Eyebrow {
+                    text: "02 · PAREADOS";
+                    index: true;
+                }
+            }
+            if S.saved.length == 0: Text {
+                text: "Nenhum celular pareado ainda. O primeiro pareamento pede o PIN; depois conecta sozinho.";
+                font-size: 13px;
+                color: T.muted;
+                wrap: word-wrap;
+            }
+            for d[i] in S.saved: Rectangle {
+                height: i == 0 ? 28px : 47px;
+                if i > 0: Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: T.border;
+                }
+                property <bool> armed;
+                HorizontalLayout {
+                    padding-top: i == 0 ? 0 : 9px;
+                    padding-bottom: i == 0 ? 0 : 9px;
+                    spacing: 10px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: d.name;
+                        color: T.text;
+                        font-weight: 500;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: d.meta;
+                        font-family: T.font-mono;
+                        font-size: 12px;
+                        color: T.muted;
+                        vertical-alignment: center;
+                    }
+                    // "Esquecer": o 1º clique pede confirmação no próprio botão; o 2º (em até 4 s) apaga
+                    if !armed: IconBtn {
+                        size: 28px;
+                        icon: "x";
+                        icon-size: 16px;
+                        label: "Esquecer " + d.name;
+                        clicked => {
+                            armed = true;
+                            disarm.running = true;
+                        }
+                    }
+                    if armed: Rectangle {
+                        width: forget-t.preferred-width + 20px;
+                        height: 28px;
+                        border-radius: T.r-sm;
+                        background: fa.has-hover ? T.wash : transparent;
+                        forget-t := Text {
+                            text: "Esquecer?";
+                            color: T.error;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+                        fa := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                armed = false;
+                                disarm.running = false;
+                                A.forget(d.id);
+                            }
+                        }
+                    }
+                }
+                disarm := Timer {
+                    interval: 4s;
+                    running: false;
+                    triggered => {
+                        armed = false;
+                        self.running = false;
+                    }
+                }
+            }
+        }
+    }
+}

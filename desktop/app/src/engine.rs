@@ -1,5 +1,5 @@
 //! Orquestrador do app desktop: liga sessão, áudio, descoberta, USB e preferências, e
-//! publica o estado para a interface (`bzmic://state`) e os medidores (`bzmic://meter`).
+//! publica o estado, os medidores e os números do vídeo para a interface (trait [`Notify`]).
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
@@ -22,16 +22,23 @@ use bezra_mic_core::session::{ConnectParams, MediaError, MediaEvent, MediaOption
 use bezra_mic_core::video::{MirrorMode, VideoHub, VideoOptions, VideoStreamInfo};
 use parking_lot::Mutex;
 use serde::Serialize;
-use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, Manager};
 
-use crate::preview::{Codec, Preview};
+use crate::preview::{FrameSink, Preview, PreviewSize};
 use crate::settings::{SavedDevice, Settings};
 use crate::vcam::{self, Feeder, FeederCtl, FeederState, VcamProbe};
 
-pub const EV_STATE: &str = "bzmic://state";
-pub const EV_METER: &str = "bzmic://meter";
-pub const EV_VIDEO: &str = "bzmic://video";
+/// Quem mostra o motor na tela. Os métodos são chamados de threads do motor (nunca da thread
+/// da interface): a implementação repassa para o laço de eventos da janela.
+pub trait Notify: Send + Sync + 'static {
+    /// Estado novo (só quando mudou).
+    fn state(&self, snap: Snapshot);
+    /// Medidores do áudio, ~20 Hz, só com a janela visível.
+    fn meter(&self, m: Meter);
+    /// Números do vídeo, ~4 Hz, só com a janela visível e a câmera em uso.
+    fn video(&self, v: VideoMeter);
+    /// O instalador da atualização começou: o app precisa fechar.
+    fn quit(&self);
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum TargetKind {
@@ -373,11 +380,15 @@ fn stop_session(old: SessionSlot) {
 
 pub struct Engine {
     /// `None` no motor sem janela dos testes.
-    app: Option<AppHandle>,
+    app: Option<Arc<dyn Notify>>,
+    /// Pasta de dados locais do usuário (instaladores baixados da atualização).
+    local_data_dir: Option<PathBuf>,
     settings_path: PathBuf,
     inner: Mutex<Inner>,
     /// Serializa as gravações do `settings.json` (feitas fora da trava `inner`).
     save_lock: Mutex<()>,
+    /// O `settings.json` já existia ao abrir.
+    had_settings: bool,
     /// Uma verificação de atualização por vez.
     update_busy: AtomicBool,
     shortcut_ok: AtomicBool,
@@ -388,7 +399,6 @@ pub struct Engine {
     resource_dir: Option<PathBuf>,
     pc_name: String,
     started: Instant,
-    pub tray_mute_item: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
     /// Destino dos quadros da câmera, o mesmo para todas as sessões (a prévia e a câmera
     /// virtual não precisam assinar de novo a cada reconexão).
     hub: Arc<VideoHub>,
@@ -595,20 +605,22 @@ fn media_error(e: MediaError) -> String {
 }
 
 impl Engine {
-    pub fn new(app: AppHandle) -> Arc<Engine> {
-        let config_dir = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let resource_dir = app.path().resource_dir().ok();
-        Self::build(Some(app), config_dir, resource_dir)
+    /// Motor do app com janela: pastas do usuário e de recursos em [`crate::paths`].
+    pub fn new(app: Arc<dyn Notify>) -> Arc<Engine> {
+        let config_dir = crate::paths::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        Self::build(Some(app), config_dir, crate::paths::local_data_dir(), crate::paths::resource_dir())
     }
 
     /// Motor sem janela (testes ponta a ponta): nada é emitido.
     #[cfg(test)]
     pub fn new_headless(config_dir: PathBuf) -> Arc<Engine> {
-        Self::build(None, config_dir, None)
+        Self::build(None, config_dir, None, None)
     }
 
-    fn build(app: Option<AppHandle>, config_dir: PathBuf, resource_dir: Option<PathBuf>) -> Arc<Engine> {
+    fn build(app: Option<Arc<dyn Notify>>, config_dir: PathBuf, local_data_dir: Option<PathBuf>, resource_dir: Option<PathBuf>) -> Arc<Engine> {
         let settings_path = config_dir.join("settings.json");
+        // já havia preferências (app instalado antes): serve para avisar da atualização
+        let had_settings = settings_path.exists();
         let settings = Settings::load(&settings_path);
 
         #[cfg(target_os = "linux")]
@@ -637,6 +649,7 @@ impl Engine {
         vcam::set_resource_dir(resource_dir.clone());
         let engine = Arc::new(Engine {
             app,
+            local_data_dir,
             settings_path,
             inner: Mutex::new(Inner {
                 settings,
@@ -669,6 +682,7 @@ impl Engine {
                 window_visible: true,
             }),
             save_lock: Mutex::new(()),
+            had_settings,
             update_busy: AtomicBool::new(false),
             shortcut_ok: AtomicBool::new(true),
             playout,
@@ -678,7 +692,6 @@ impl Engine {
             resource_dir,
             pc_name: pc_name(),
             started: Instant::now(),
-            tray_mute_item: Mutex::new(None),
             hub: VideoHub::new(),
             preview: Mutex::new(None),
             vcam: Mutex::new(None),
@@ -781,9 +794,8 @@ impl Engine {
         self.set_update(|u| u.state = "downloading".into());
         // pasta do próprio app (por usuário), não a pasta temporária compartilhada
         let dir = self
-            .app
-            .as_ref()
-            .and_then(|a| a.path().app_local_data_dir().ok())
+            .local_data_dir
+            .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("br.com.bezratech.mic"))
             .join("updates");
         match crate::updater::download(&asset, &dir, |p| self.set_update(|u| u.progress = p)) {
@@ -806,7 +818,7 @@ impl Engine {
 
     /// Botão "Atualizar agora". Windows: instala por cima e reabre o app. Outros sistemas:
     /// abre a página de download.
-    pub fn install_update(&self) -> Result<(), String> {
+    pub fn install_update(self: &Arc<Self>) -> Result<(), String> {
         // um clique = uma ação, por mais chamadas que a interface mande em sequência
         if !crate::updater::UPDATE_CLICK_GATE.try_pass() {
             log::warn!("clique repetido em \"atualizar\" ignorado");
@@ -821,16 +833,20 @@ impl Engine {
                 // primeiro a tela "Atualizando o Bezra Mic" aparece; só depois o instalador
                 // (silencioso) começa e o app fecha. O instalador reabre o app ao terminar.
                 self.set_update(|u| u.state = "installing".into());
-                let me = self.app.as_ref().map(|a| (a.clone(), a.state::<Arc<Engine>>().inner().clone()));
+                let eng = self.clone();
                 thread::spawn(move || {
                     thread::sleep(Duration::from_millis(1600));
                     log::info!("instalando atualização: {}", path.display());
                     let r = crate::updater::launch_installer(&path, &sha256);
-                    let Some((app, eng)) = me else { return };
                     match r {
                         Ok(()) => {
                             thread::sleep(Duration::from_millis(400));
-                            crate::quit(&app);
+                            // fecha o app (o instalador troca os arquivos e o abre de novo)
+                            eng.shutdown();
+                            match &eng.app {
+                                Some(app) => app.quit(),
+                                None => log::warn!("instalador aberto sem janela para fechar"),
+                            }
                         }
                         Err(e) => {
                             log::warn!("atualização: {e}");
@@ -851,7 +867,8 @@ impl Engine {
                     u.message = None;
                     u.progress = 0.0;
                 });
-                if let Some(me) = self.app.as_ref().map(|a| a.state::<Arc<Engine>>().inner().clone()) {
+                if self.app.is_some() {
+                    let me = self.clone();
                     thread::spawn(move || me.check_update_once());
                 }
                 Ok(())
@@ -860,8 +877,10 @@ impl Engine {
             (Some("installing"), _) => Ok(()), // clique repetido: o instalador já foi aberto
             // só abre a página quando há mesmo uma versão nova sem download pelo app
             (Some("available"), _) => {
-                let app = self.app.as_ref().ok_or("sem janela")?;
-                crate::updater::open_in_browser(app, crate::updater::RELEASES_PAGE)
+                if self.app.is_none() {
+                    return Err("sem janela".into());
+                }
+                crate::updater::open_in_browser(crate::updater::RELEASES_PAGE)
             }
             _ => Ok(()),
         }
@@ -972,8 +991,30 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn settings(&self) -> Settings {
         self.inner.lock().settings.clone()
+    }
+
+    /// Chamado uma vez ao abrir: devolve a versão atual se o app acabou de ser atualizado
+    /// (outra versão na última abertura) e grava a atual. A 1.3.x guardava a versão no
+    /// navegador embutido; com preferências já gravadas e sem versão, conta como atualização.
+    pub fn take_updated_version(&self) -> Option<String> {
+        let current = env!("CARGO_PKG_VERSION");
+        let prev = {
+            let mut g = self.inner.lock();
+            let prev = g.settings.last_version.clone();
+            if prev.as_deref() == Some(current) {
+                return None;
+            }
+            g.settings.last_version = Some(current.into());
+            prev
+        };
+        self.save_settings();
+        match prev {
+            Some(p) => (p != current).then(|| current.into()),
+            None => self.had_settings.then(|| current.into()),
+        }
     }
 
     // ------------------------------------------------------------ mudo
@@ -986,9 +1027,7 @@ impl Engine {
             s.set_mute(muted);
         }
         drop(g);
-        if let Some(item) = self.tray_mute_item.lock().as_ref() {
-            let _ = item.set_text(if muted { "Ativar microfone" } else { "Silenciar microfone" });
-        }
+        // o menu da bandeja acompanha pelo estado (`muted`)
         self.schedule_emit();
     }
 
@@ -1279,11 +1318,6 @@ impl Engine {
         None // IP do controle : 48652 (USB: 127.0.0.1, pelo túnel do adb)
     }
 
-    fn emit<S: Serialize + Clone>(&self, ev: &str, payload: S) {
-        if let Some(app) = &self.app {
-            let _ = app.emit(ev, payload);
-        }
-    }
 
     #[cfg(test)]
     pub fn hub(&self) -> Arc<VideoHub> {
@@ -1392,10 +1426,6 @@ impl Engine {
         self.save_and_apply(|s| s.av_sync = on)
     }
 
-    pub fn request_keyframe(&self) -> bool {
-        self.inner.lock().session.as_ref().is_some_and(|(s, _)| s.request_keyframe())
-    }
-
     /// Pede de novo a lista de câmeras ao celular (ex.: depois de dar a permissão lá).
     pub fn refresh_cameras(&self) -> Result<(), String> {
         let g = self.inner.lock();
@@ -1466,17 +1496,10 @@ impl Engine {
 
     // ------------------------------------------------------------ prévia
 
-    /// Liga a prévia: `codec` "h264" (WebCodecs na interface) ou "jpeg" (reserva).
-    pub fn start_preview(self: &Arc<Self>, channel: Channel<InvokeResponseBody>, codec: &str, max_width: u32, max_fps: u32) -> Result<(), String> {
-        let codec = Codec::parse(codec).ok_or("Formato de prévia inválido.")?;
-        let sink: crate::preview::Sink = Arc::new(move |b: Vec<u8>| channel.send(InvokeResponseBody::Raw(b)).is_ok());
-        let me = Arc::downgrade(self);
-        let keyframe: crate::preview::KeyframeFn = Arc::new(move || {
-            if let Some(e) = me.upgrade() {
-                e.request_keyframe();
-            }
-        });
-        let p = Preview::start(codec, self.hub.clone(), sink, keyframe, max_width, max_fps);
+    /// Liga a prévia: quadros já decodificados, reduzidos para `size` (o tamanho em pixels em
+    /// que a interface mostra a prévia) e entregues em RGBA a `sink`, a no máximo `max_fps`.
+    pub fn start_preview(&self, sink: FrameSink, size: Arc<PreviewSize>, max_fps: u32) -> Result<(), String> {
+        let p = Preview::start(self.hub.clone(), self.vcam_ctl.clone(), sink, size, max_fps);
         let old = self.preview.lock().replace(p);
         if let Some(o) = old {
             o.stop();
@@ -1702,7 +1725,9 @@ impl Engine {
         if g.last_snapshot.as_ref() != Some(&snap) {
             g.last_snapshot = Some(snap.clone());
             drop(g);
-            self.emit(EV_STATE, snap);
+            if let Some(app) = &self.app {
+                app.state(snap);
+            }
         }
     }
 
@@ -2008,10 +2033,10 @@ impl Engine {
 
             // medidores a 20 Hz (só com a janela visível)
             let visible = self.inner.lock().window_visible;
-            if visible {
-                self.emit(EV_METER, self.meter());
+            if let (true, Some(app)) = (visible, &self.app) {
+                app.meter(self.meter());
                 if tick.is_multiple_of(5) && self.inner.lock().settings.media_mode != "audio" {
-                    self.emit(EV_VIDEO, self.video_meter());
+                    app.video(self.video_meter());
                 }
             }
             if tick.is_multiple_of(10) {
@@ -2111,5 +2136,33 @@ mod tests {
         assert!(parse_address(&"a".repeat(300)).is_err());
         assert_eq!(latency_name("ultra"), "ultra");
         assert_eq!(latency_name("<script>"), "balanced");
+    }
+
+    #[test]
+    fn announces_update_once() {
+        let dir = std::env::temp_dir().join(format!("bzmic-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // instalação nova: nada a avisar
+        let e = Engine::new_headless(dir.clone());
+        assert_eq!(e.take_updated_version(), None);
+        e.shutdown();
+        // versão antiga gravada: avisa uma vez só
+        let path = dir.join("settings.json");
+        let mut s = Settings::load(&path);
+        s.last_version = Some("1.3.6".into());
+        s.save(&path);
+        let e = Engine::new_headless(dir.clone());
+        assert_eq!(e.take_updated_version().as_deref(), Some(env!("CARGO_PKG_VERSION")).filter(|v| *v != "1.3.6"));
+        assert_eq!(e.take_updated_version(), None);
+        e.shutdown();
+        // preferências da 1.3.x (sem versão gravada): conta como atualização
+        let mut s = Settings::load(&path);
+        s.last_version = None;
+        s.save(&path);
+        let e = Engine::new_headless(dir.clone());
+        assert_eq!(e.take_updated_version().as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        e.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

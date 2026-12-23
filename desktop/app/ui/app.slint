@@ -1,0 +1,400 @@
+// Janela principal do Bezra Mic (sem moldura, com barra de título própria) e ícone da bandeja.
+
+import { T } from "theme.slint";
+import { Icon } from "icons.slint";
+import { S, A, Opt, SegOpt, Device, Saved, Part, Stat, Toast } from "state.slint";
+import { Btn, IconBtn, ScrollCol } from "widgets.slint";
+import { ConnectionColumn } from "connection.slint";
+import { Hero } from "hero.slint";
+import { CameraCard } from "camera.slint";
+import { OutputCard } from "output.slint";
+import { PinModal, SettingsModal, UpdateOverlay } from "modals.slint";
+
+export { T, S, A, Opt, SegOpt, Device, Saved, Part, Stat, Toast }
+
+component TitleBar inherits Rectangle {
+    callback open-settings();
+    height: 46px;
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: T.border;
+    }
+    // arrastar a barra move a janela; clique duplo não maximiza (como na 1.3.x)
+    WindowMoveArea {
+        HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 8px;
+            spacing: 0;
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                Image {
+                    source: @image-url("img/symbol-small.png");
+                    width: 18px;
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    image-fit: contain;
+                }
+                Text {
+                    text: "Bezra Mic";
+                    font-family: T.font-display;
+                    font-weight: 600;
+                    font-size: 15px;
+                    letter-spacing: -0.3px;
+                    color: T.text;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "•";
+                    color: T.coral-500;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "CELULAR COMO MICROFONE E WEBCAM";
+                    font-family: T.font-display;
+                    font-size: 11px;
+                    font-weight: 500;
+                    letter-spacing: 2px;
+                    color: T.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            HorizontalLayout {
+                spacing: 2px;
+                alignment: end;
+                IconBtn {
+                    y: (parent.height - self.height) / 2;
+                    icon: T.dark ? "sun" : "moon";
+                    label: "Alternar tema";
+                    clicked => {
+                        A.toggle-theme();
+                    }
+                }
+                IconBtn {
+                    y: (parent.height - self.height) / 2;
+                    icon: "settings";
+                    label: "Ajustes";
+                    clicked => {
+                        root.open-settings();
+                    }
+                }
+                Rectangle {
+                    width: 13px;
+                    Rectangle {
+                        width: 1px;
+                        height: 18px;
+                        background: T.border-strong;
+                    }
+                }
+                IconBtn {
+                    y: (parent.height - self.height) / 2;
+                    icon: "minus";
+                    label: "Minimizar";
+                    clicked => {
+                        A.minimize();
+                    }
+                }
+                IconBtn {
+                    y: (parent.height - self.height) / 2;
+                    icon: "x";
+                    close: true;
+                    label: "Fechar";
+                    clicked => {
+                        A.close();
+                    }
+                }
+            }
+        }
+    }
+}
+
+component UpdateBar inherits Rectangle {
+    border-radius: T.r-md;
+    border-width: 1px;
+    border-color: T.border;
+    background: T.card;
+    clip: true;
+    property <color> tint: S.upd-kind == "ready" ? #5DB872 : S.upd-kind == "error" ? #D86A6A : #CC785C;
+    property <color> fg: S.upd-kind == "ready" ? T.success : S.upd-kind == "error" ? T.error : T.coral-400;
+    // brilho à esquerda (radial-gradient no CSS)
+    Rectangle {
+        x: -self.width / 2;
+        width: min(parent.width, 420px);
+        height: parent.height * 1.6;
+        y: -parent.height * 0.3;
+        background: @radial-gradient(circle, root.tint.with-alpha(0.14) 0%, root.tint.with-alpha(0) 70%);
+    }
+    HorizontalLayout {
+        padding-top: 12px;
+        padding-bottom: 12px;
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 14px;
+        Rectangle {
+            width: 36px;
+            height: 36px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: root.tint.with-alpha(0.15);
+            border-width: 1px;
+            border-color: root.tint.with-alpha(0.29);
+            Icon {
+                name: S.upd-icon;
+                weight: 2;
+                color: root.fg;
+                transform-rotation: S.upd-icon == "spin" ? 360deg * T.saw(0.9) : 0deg;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text {
+                    text: S.upd-title;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: T.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if S.upd-ver != "": Rectangle {
+                    border-radius: 9px;
+                    height: 18px;
+                    y: (parent.height - self.height) / 2;
+                    width: vt.preferred-width + 14px;
+                    background: #CC785C1F;
+                    border-width: 1px;
+                    border-color: #CC785C40;
+                    vt := Text {
+                        text: S.upd-ver;
+                        font-family: T.font-mono;
+                        font-size: 11px;
+                        color: T.accent-text;
+                    }
+                }
+            }
+            if S.upd-sub != "": Text {
+                text: S.upd-sub;
+                font-size: 12.5px;
+                color: T.muted;
+                wrap: word-wrap;
+            }
+            if S.upd-progress-show: Rectangle {
+                height: 5px + 6px;
+                Rectangle {
+                    y: 6px;
+                    height: 5px;
+                    border-radius: 2.5px;
+                    background: T.wash;
+                    clip: true;
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * clamp(S.upd-progress, 0, 1);
+                        border-radius: 2.5px;
+                        background: @linear-gradient(90deg, T.coral-600 0%, T.coral-400 100%);
+                        animate width { duration: 350ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+                    }
+                }
+            }
+        }
+        if S.upd-progress-show: Text {
+            text: S.upd-pct;
+            min-width: 40px;
+            font-family: T.font-mono;
+            font-size: 12.5px;
+            color: T.text-body;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        if S.upd-action != "": VerticalLayout {
+            alignment: center;
+            Btn {
+                sm: true;
+                text: S.upd-action;
+                // um clique = uma ação: o botão espera 3 s (o motor também recusa repetições)
+                enabled: !gate.running;
+                clicked => {
+                    gate.running = true;
+                    A.update-action();
+                }
+            }
+        }
+    }
+    gate := Timer {
+        interval: 3s;
+        running: false;
+        triggered => {
+            self.running = false;
+        }
+    }
+}
+
+component Toasts inherits VerticalLayout {
+    spacing: 8px;
+    alignment: end;
+    for t in S.toasts: HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            height: 40px;
+            width: min(560px, tl.preferred-width);
+            border-radius: 20px;
+            background: T.charcoal-750;
+            border-width: 1px;
+            border-color: T.hero-border;
+            drop-shadow-blur: 40px;
+            drop-shadow-offset-y: 16px;
+            drop-shadow-color: #00000066;
+            tl := HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 10px;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: t.kind == "err" ? T.error : t.kind == "ok" ? T.success : T.coral-500;
+                }
+                Text {
+                    text: t.text;
+                    color: T.cream-50;
+                    font-size: 13.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Bezra Mic";
+    icon: @image-url("../icons/128x128.png");
+    no-frame: true;
+    preferred-width: 1120px;
+    preferred-height: 790px;
+    min-width: 940px;
+    min-height: 660px;
+    background: T.bg;
+    default-font-family: "Onest";
+    default-font-size: 14px;
+
+    in-out property <bool> settings-open;
+    // a área da janela não está à mostra (minimizada/oculta): o Rust não desenha nada
+    in-out property <string> manual-ip;
+    in-out property <string> manual-pin;
+
+    // Esc fecha as janelas; Tab passa pelos controles
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                if (S.pin-open) {
+                    A.pin-cancel();
+                    return accept;
+                }
+                if (root.settings-open) {
+                    root.settings-open = false;
+                    return accept;
+                }
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        TitleBar {
+            open-settings => {
+                root.settings-open = true;
+            }
+        }
+        if S.upd-show && !S.uo-show: HorizontalLayout {
+            padding-top: 8px;
+            padding-left: 20px;
+            padding-right: 20px;
+            UpdateBar { }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            padding: 18px;
+            spacing: 18px;
+            ScrollCol {
+                min-width: 360px;
+                max-width: 400px;
+                preferred-width: 0;
+                horizontal-stretch: 0.4;
+                ConnectionColumn {
+                    manual-ip <=> root.manual-ip;
+                    manual-pin <=> root.manual-pin;
+                }
+            }
+            ScrollCol {
+                preferred-width: 0;
+                horizontal-stretch: 0.6;
+                Hero {
+                    narrow: root.width <= 1040px;
+                }
+                CameraCard { }
+                OutputCard { }
+            }
+        }
+    }
+
+    Toasts {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height - 18px;
+    }
+
+    if root.settings-open: SettingsModal {
+        close => {
+            root.settings-open = false;
+        }
+    }
+    if S.pin-open: PinModal { }
+    if S.uo-show: UpdateOverlay { }
+}
+
+// ícone na bandeja do sistema (clique abre a janela; menu: abrir, silenciar, sair)
+export component Tray inherits SystemTrayIcon {
+    in property <bool> muted;
+    callback show-window();
+    callback toggle-mute();
+    callback quit();
+    icon: @image-url("../icons/64x64.png");
+    tooltip: "Bezra Mic";
+    title: "Bezra Mic";
+    clicked => {
+        root.show-window();
+    }
+    Menu {
+        MenuItem {
+            title: "Abrir Bezra Mic";
+            activated => {
+                root.show-window();
+            }
+        }
+        MenuItem {
+            title: root.muted ? "Ativar microfone" : "Silenciar microfone";
+            activated => {
+                root.toggle-mute();
+            }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Sair";
+            activated => {
+                root.quit();
+            }
+        }
+    }
+}

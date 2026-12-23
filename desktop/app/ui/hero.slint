@@ -1,0 +1,341 @@
+// Painel ao vivo (o "tile" escuro): estado, nome do celular, botão de mudo, onda, medidor e números.
+
+import { T } from "theme.slint";
+import { Icon } from "icons.slint";
+import { S, A, Stat } from "state.slint";
+import { Btn } from "widgets.slint";
+
+component StatBox inherits Rectangle {
+    in property <Stat> s;
+    border-radius: T.r-md;
+    background: T.hero-raised;
+    min-width: 0;
+    VerticalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 3px;
+        Text {
+            text: s.label;
+            font-family: T.font-display;
+            font-size: 10px;
+            letter-spacing: 1.6px;
+            color: T.stone-400;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 2px;
+            alignment: start;
+            Text {
+                text: s.value;
+                font-family: T.font-mono;
+                font-size: 15px;
+                color: s.cls == "good" ? T.good-text : s.cls == "warn" ? T.warn-text : s.cls == "bad" ? T.bad-text : T.hero-text;
+                vertical-alignment: bottom;
+            }
+            if s.unit != "": Text {
+                text: s.unit;
+                font-family: T.font-mono;
+                font-size: 11px;
+                color: T.hero-muted;
+                vertical-alignment: bottom;
+                // alinha a base com o número maior
+                height: 19px;
+            }
+        }
+    }
+}
+
+// onda: barras espelhadas do histórico do nível (as mais antigas mais apagadas)
+component Wave inherits Rectangle {
+    border-radius: T.r-lg;
+    background: T.charcoal-900;
+    border-width: 1px;
+    border-color: T.hero-border;
+    clip: true;
+    property <int> n: S.wave.length;
+    property <length> gap: 2px;
+    property <length> bw: max(1px, (self.width - 2px - self.gap * (self.n - 1)) / max(self.n, 1));
+    // grade sutil
+    for k in 3: Rectangle {
+        y: round(parent.height * (k + 1) / 4 / 1px) * 1px;
+        height: 1px;
+        background: #FAF9F50B;
+    }
+    for v[i] in S.wave: Rectangle {
+        property <float> age: i / max(root.n, 1);
+        property <length> h: max(1.5px, v * v * (root.height * 0.86));
+        x: 1px + i * (root.bw + root.gap);
+        y: (root.height - self.h) / 2;
+        width: root.bw;
+        height: self.h;
+        // as antigas somem aos poucos; transparência na própria cor (sem camada de opacidade,
+        // que no renderizador por software custa uma cópia por barra a cada quadro)
+        property <float> alpha: 0.15 + 0.85 * self.age * self.age;
+        // barras altas puxam para o coral-300, como o degradê da 1.3.x
+        property <color> tone: T.coral-500.mix(T.coral-300, 1 - 0.5 * self.h / root.height);
+        background: v > 0.02 ? self.tone.with-alpha(self.alpha) : #A09D96.with-alpha(0.35 * self.alpha);
+    }
+    Text {
+        x: 20px;
+        width: parent.width - 40px;
+        text: S.viz-text;
+        color: S.viz-warn ? T.warning : T.hero-muted;
+        font-weight: S.viz-warn ? 600 : 400;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+export component Hero inherits Rectangle {
+    in property <bool> narrow;
+    background: T.hero-bg;
+    border-width: 1px;
+    border-color: T.hero-border;
+    border-radius: T.r-xl;
+    drop-shadow-blur: 60px;
+    drop-shadow-offset-y: 24px;
+    drop-shadow-color: T.shadow;
+
+    property <bool> live: S.status == "connected";
+    property <bool> pulsing: S.status == "connecting" || S.status == "reconnecting";
+    property <color> pill-fg: S.hero-muted ? T.warning : live ? T.good-text : pulsing ? T.coral-300 : S.status == "error" ? T.bad-text : T.hero-muted;
+    property <color> pill-bg: S.hero-muted ? #D4A0171F : live ? #5DB8721F : pulsing ? #CC785C24 : S.status == "error" ? #D86A6A1F : T.hero-raised;
+    property <color> dot: S.hero-muted ? T.warning : live ? T.success : pulsing ? T.coral-500 : S.status == "error" ? T.error : T.stone-400;
+
+    VerticalLayout {
+        padding-top: 20px;
+        padding-bottom: 16px;
+        padding-left: 22px;
+        padding-right: 22px;
+        spacing: 14px;
+
+        HorizontalLayout {
+            spacing: 16px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: start;
+                spacing: 0;
+                HorizontalLayout {
+                    alignment: start;
+                    Rectangle {
+                        height: 26px;
+                        border-radius: 13px;
+                        background: root.pill-bg;
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 11px;
+                            spacing: 8px;
+                            Rectangle {
+                                width: 7px;
+                                // "ao vivo": anel verde que se expande e some
+                                property <float> f: live && !S.hero-muted ? T.saw(2) : 0;
+                                if live && !S.hero-muted: Rectangle {
+                                    width: 7px + 14px * min(1, parent.f / 0.7);
+                                    height: self.width;
+                                    border-radius: self.width / 2;
+                                    background: #5DB872.with-alpha(0.55 * max(0, 1 - parent.f / 0.7));
+                                }
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    background: root.dot.with-alpha(pulsing ? 1 - 0.65 * T.wave(1) : 1);
+                                }
+                            }
+                            Text {
+                                text: S.pill;
+                                font-size: 12px;
+                                font-weight: 500;
+                                letter-spacing: 0.24px;
+                                color: root.pill-fg;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                Text {
+                    text: S.hero-title;
+                    font-family: T.font-display;
+                    font-weight: 600;
+                    font-size: 28px;
+                    letter-spacing: -1px;
+                    color: T.hero-text;
+                    overflow: elide;
+                    height: 31px + 14px;
+                    vertical-alignment: center;
+                }
+                // detalhes: Wi-Fi • IP • 48 kHz · 16 bits • 82% • anti-perda ativo
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    for p[i] in S.hero-sub: HorizontalLayout {
+                        spacing: 8px;
+                        if i > 0: Text {
+                            text: "•";
+                            color: T.coral-400;
+                            font-size: 13.5px;
+                            vertical-alignment: center;
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            if p.icon != "": Icon {
+                                y: (parent.height - self.height) / 2;
+                                name: p.icon;
+                                size: 15px;
+                                color: T.hero-muted;
+                            }
+                            Text {
+                                text: p.text;
+                                font-family: p.mono ? T.font-mono : T.font-sans;
+                                font-size: 13.5px;
+                                color: T.hero-muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: start;
+                spacing: 10px;
+                // botão de mudo com halo do nível de áudio
+                mute-box := Rectangle {
+                    // sem "Desconectar" a coluna encolhe para o botão (encostado à direita)
+                    width: S.show-disconnect ? 106px : 76px;
+                    height: 76px;
+                    property <bool> on: live && !S.muted;
+                    if mute-box.on: Rectangle {
+                        width: 76px + 2 * S.lvl * 14px;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: #CC785C29;
+                    }
+                    Rectangle {
+                        width: 76px;
+                        height: 76px;
+                        border-radius: 38px;
+                        background: S.muted ? T.charcoal-700 : mute-box.on ? (mta.has-hover ? T.coral-700 : T.coral-600) : T.hero-raised;
+                        border-width: mute-box.on ? 0 : 1px;
+                        border-color: S.muted ? #D4A01759 : T.hero-border;
+                        drop-shadow-blur: mute-box.on ? 30px : 0;
+                        drop-shadow-offset-y: 10px;
+                        drop-shadow-color: mute-box.on ? #9C503859 : transparent;
+                        Icon {
+                            name: S.muted ? "mic-off" : "mic";
+                            size: 30px;
+                            weight: 1.6;
+                            color: S.muted ? T.warning : mute-box.on ? #fff : T.hero-muted;
+                        }
+                        mta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                A.toggle-mute();
+                            }
+                        }
+                        mfs := FocusScope {
+                            key-pressed(e) => {
+                                if (e.text == " " || e.text == "\n") {
+                                    A.toggle-mute();
+                                    return accept;
+                                }
+                                reject
+                            }
+                        }
+                        Rectangle {
+                            x: -5px;
+                            y: -5px;
+                            width: parent.width + 10px;
+                            height: parent.height + 10px;
+                            border-radius: self.width / 2;
+                            border-width: mfs.has-focus ? 2px : 0;
+                            border-color: T.coral-500;
+                        }
+                    }
+                }
+                if S.show-disconnect: HorizontalLayout {
+                    alignment: center;
+                    Btn {
+                        kind: "ghost-dark";
+                        sm: true;
+                        text: "Desconectar";
+                        clicked => {
+                            A.disconnect();
+                        }
+                    }
+                }
+            }
+        }
+
+        Wave {
+            height: 104px;
+        }
+
+        // medidor de nível: degradê fixo na largura toda, revelado até o nível; marcador de pico
+        VerticalLayout {
+            spacing: 6px;
+            Rectangle {
+                height: 8px;
+                border-radius: 4px;
+                background: T.charcoal-900;
+                border-width: 1px;
+                border-color: T.hero-border;
+                clip: true;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * S.vu;
+                    clip: true;
+                    border-radius: 4px;
+                    Rectangle {
+                        x: 0;
+                        width: root.width - 44px;
+                        background: @linear-gradient(90deg, T.coral-600 0%, T.coral-500 70%, T.coral-300 88%, #F0D2C6 100%);
+                    }
+                }
+                Rectangle {
+                    x: max(0, parent.width * S.peak - 2px);
+                    width: 2px;
+                    background: T.cream-50;
+                    opacity: 0.85;
+                }
+            }
+            HorizontalLayout {
+                alignment: space-between;
+                for l in ["-60", "-40", "-24", "-12", "-6", "0 dB"]: Text {
+                    text: l;
+                    font-family: T.font-mono;
+                    font-size: 10.5px;
+                    color: T.stone-400;
+                }
+            }
+        }
+
+        // números: 6 colunas (3 numa janela estreita)
+        if !root.narrow: HorizontalLayout {
+            spacing: 8px;
+            for s in S.stats: StatBox {
+                horizontal-stretch: 1;
+                s: s;
+            }
+        }
+        if root.narrow: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                StatBox { s: S.stats[0]; horizontal-stretch: 1; }
+                StatBox { s: S.stats[1]; horizontal-stretch: 1; }
+                StatBox { s: S.stats[2]; horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                StatBox { s: S.stats[3]; horizontal-stretch: 1; }
+                StatBox { s: S.stats[4]; horizontal-stretch: 1; }
+                StatBox { s: S.stats[5]; horizontal-stretch: 1; }
+            }
+        }
+    }
+}
