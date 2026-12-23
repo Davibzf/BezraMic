@@ -37,18 +37,23 @@ pub struct Discovery {
     stop: Arc<AtomicBool>,
     found: Arc<Mutex<HashMap<String, FoundDevice>>>,
     handle: Option<JoinHandle<()>>,
+    /// Para acordar a thread na hora de parar (ela dorme até a próxima consulta).
+    waker: Option<(UdpSocket, SocketAddr)>,
 }
 
 impl Discovery {
     pub fn start() -> std::io::Result<Discovery> {
         let sock = UdpSocket::bind(("0.0.0.0", 0))?;
         sock.set_broadcast(true)?;
-        sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+        sock.set_read_timeout(Some(QUERY_EVERY))?;
+        // a thread dorme no `recv_from` até a próxima consulta (não acorda a cada 200 ms só para
+        // olhar o pedido de parada): para parar, um datagrama vazio para a própria porta
+        let waker = sock.local_addr().ok().and_then(|a| Some((sock.try_clone().ok()?, SocketAddr::new(Ipv4Addr::LOCALHOST.into(), a.port()))));
         let stop = Arc::new(AtomicBool::new(false));
         let found: Arc<Mutex<HashMap<String, FoundDevice>>> = Default::default();
         let (s2, f2) = (stop.clone(), found.clone());
         let handle = thread::Builder::new().name("bzmic-discovery".into()).spawn(move || run(sock, &s2, &f2))?;
-        Ok(Discovery { stop, found, handle: Some(handle) })
+        Ok(Discovery { stop, found, handle: Some(handle), waker })
     }
 
     pub fn list(&self) -> Vec<FoundDevice> {
@@ -63,6 +68,10 @@ impl Discovery {
 impl Drop for Discovery {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
+        if let Some((s, to)) = &self.waker {
+            // sem isso a parada ainda acontece, só demora até a próxima consulta (≤ 1,5 s)
+            let _ = s.send_to(&[], to);
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -106,6 +115,9 @@ fn run(sock: UdpSocket, stop: &AtomicBool, found: &Mutex<HashMap<String, FoundDe
                 let _ = sock.send_to(&q, t);
             }
         }
+        // espera respostas até a hora da próxima consulta (o `Drop` acorda antes, se preciso)
+        let left = last.map_or(QUERY_EVERY, |t| QUERY_EVERY.saturating_sub(t.elapsed()));
+        let _ = sock.set_read_timeout(Some(left.max(Duration::from_millis(10))));
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             if let Some(r) = parse_discovery_reply(&buf[..n]) {
                 record(&mut found.lock(), from, r, Instant::now());
@@ -185,6 +197,16 @@ mod tests {
             record(&mut m, from("10.0.0.2"), r, t0);
         }
         assert_eq!(m.len(), MAX_DEVICES);
+    }
+
+    /// A thread dorme até a próxima consulta (1,5 s), mas parar é imediato (o `Drop` a acorda).
+    #[test]
+    fn stops_promptly() {
+        let Ok(d) = Discovery::start() else { return }; // sem rede no ambiente de teste
+        thread::sleep(Duration::from_millis(50));
+        let t = Instant::now();
+        drop(d);
+        assert!(t.elapsed() < Duration::from_millis(1000), "parar levou {:?}", t.elapsed());
     }
 
     #[test]

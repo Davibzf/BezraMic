@@ -215,7 +215,11 @@ impl VideoFrame {
             let ur = &up[cr..cr + w.div_ceil(2)];
             let vr = &vp[cr..cr + w.div_ceil(2)];
             let o = &mut out[row * stride..row * stride + w * BPP];
-            yuv_row::<RI, BI, BPP>(yr, ur, vr, o, c);
+            if BPP == 4 {
+                yuv_row4::<RI, BI>(yr, ur, vr, o, c);
+            } else {
+                yuv_row::<RI, BI, BPP>(yr, ur, vr, o, c);
+            }
         }
     }
 
@@ -310,6 +314,82 @@ fn yuv_row<const RI: usize, const BI: usize, const BPP: usize>(y: &[u8], u: &[u8
         let e = v[k] as i32 - 128;
         let l = (y[w - 1] as i32 - c.y_off) * c.y_mul + 128;
         px::<RI, BI, BPP>(last, l, c.rv * e, c.gu * d + c.gv * e, c.bu * d);
+    }
+}
+
+/// Como [`yuv_row`] para RGBA/BGRA (4 bytes por pixel). Em x86-64 usa SSE2 (presente em todo
+/// x86-64, sem checagem em tempo de execução), 8 pixels por vez: as mesmas contas inteiras, com
+/// resultado idêntico ao byte — `pmaddwd` faz os produtos 16×16→32 exatos, o deslocamento é
+/// aritmético como o `>>` do Rust e `packs`/`packus` fazem o mesmo `clamp(0, 255)`. As sobras do
+/// fim da linha (e as outras arquiteturas) passam pelo caminho genérico.
+#[inline]
+fn yuv_row4<const RI: usize, const BI: usize>(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], c: Coef) {
+    let w = y.len();
+    #[cfg(target_arch = "x86_64")]
+    let done = {
+        let full = w / 8 * 8;
+        // SAFETY: SSE2 faz parte da base do x86-64; os índices ficam dentro de `y[..full]`,
+        // `u/v[..full / 2]` e `out[..full * 4]`, checados abaixo.
+        assert!(u.len() >= full / 2 && v.len() >= full / 2 && out.len() >= full * 4);
+        unsafe { sse2::yuv_row4::<RI, BI>(&y[..full], u, v, out, c) };
+        full
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    if done < w {
+        yuv_row::<RI, BI, 4>(&y[done..], &u[done / 2..], &v[done / 2..], &mut out[done * 4..w * 4], c);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod sse2 {
+    use super::Coef;
+    use core::arch::x86_64::*;
+
+    /// `y.len()` múltiplo de 8; `u`, `v` com ao menos `y.len() / 2` e `out` com `4 × y.len()`.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn yuv_row4<const RI: usize, const BI: usize>(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], c: Coef) {
+        // pares (a, b) para o pmaddwd: lane i32 = x0·a + x1·b
+        let pair = |a: i32, b: i32| _mm_set1_epi32((b << 16) | (a & 0xFFFF));
+        let (k_lum, k_r, k_g, k_b) = (pair(c.y_mul, 128), pair(c.rv, 0), pair(c.gu, c.gv), pair(c.bu, 0));
+        let (zero, one) = (_mm_setzero_si128(), _mm_set1_epi16(1));
+        let (y_off, c128) = (_mm_set1_epi16(c.y_off as i16), _mm_set1_epi16(128));
+        let alpha = _mm_set1_epi8(-1);
+        for k in 0..y.len() / 8 {
+            unsafe {
+                let yp = y.as_ptr().add(k * 8);
+                let y16 = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64(yp.cast()), zero), y_off);
+                // 4 amostras de croma, cada uma repetida para os 2 pixels que a dividem
+                let cu = u.as_ptr().add(k * 4).cast::<i32>().read_unaligned();
+                let cv = v.as_ptr().add(k * 4).cast::<i32>().read_unaligned();
+                let d = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(cu), zero), c128);
+                let e = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(cv), zero), c128);
+                let (d, e) = (_mm_unpacklo_epi16(d, d), _mm_unpacklo_epi16(e, e));
+                // (l + ruv) >> 8 etc. para os pixels 0..4 (lo) e 4..8 (hi)
+                let half = |lo: bool| {
+                    let un = |a, b| if lo { _mm_unpacklo_epi16(a, b) } else { _mm_unpackhi_epi16(a, b) };
+                    let l = _mm_madd_epi16(un(y16, one), k_lum);
+                    let r = _mm_srai_epi32::<8>(_mm_add_epi32(l, _mm_madd_epi16(un(e, zero), k_r)));
+                    let g = _mm_srai_epi32::<8>(_mm_sub_epi32(l, _mm_madd_epi16(un(d, e), k_g)));
+                    let b = _mm_srai_epi32::<8>(_mm_add_epi32(l, _mm_madd_epi16(un(d, zero), k_b)));
+                    (r, g, b)
+                };
+                let (r0, g0, b0) = half(true);
+                let (r1, g1, b1) = half(false);
+                let sat = |a, b| {
+                    let p = _mm_packs_epi32(a, b);
+                    _mm_packus_epi16(p, p)
+                };
+                let (r, g, b) = (sat(r0, r1), sat(g0, g1), sat(b0, b1));
+                let (c0, c2) = if RI == 0 { (r, b) } else { (b, r) };
+                let _ = BI;
+                let xg = _mm_unpacklo_epi8(c0, g);
+                let xa = _mm_unpacklo_epi8(c2, alpha);
+                let op = out.as_mut_ptr().add(k * 32);
+                _mm_storeu_si128(op.cast(), _mm_unpacklo_epi16(xg, xa));
+                _mm_storeu_si128(op.add(16).cast(), _mm_unpackhi_epi16(xg, xa));
+            }
+        }
     }
 }
 
@@ -467,6 +547,36 @@ mod tests {
             let mut bgr = vec![0; 5 * 3 * 3];
             f.write_bgr24(&mut bgr, 0, cs);
             assert!((bgr[2] as i32 - rgb[0]).abs() <= 2);
+        }
+    }
+
+    /// O caminho rápido de RGBA/BGRA dá exatamente o mesmo que o genérico (todas as larguras,
+    /// matrizes e faixas, com sobras no fim da linha).
+    #[test]
+    fn fast_rgba_matches_generic() {
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        for w in 1usize..70 {
+            let y: Vec<u8> = (0..w).map(|_| rnd()).collect();
+            let u: Vec<u8> = (0..w.div_ceil(2)).map(|_| rnd()).collect();
+            let v: Vec<u8> = (0..w.div_ceil(2)).map(|_| rnd()).collect();
+            for matrix in [ColorMatrix::Bt601, ColorMatrix::Bt709] {
+                for full_range in [false, true] {
+                    let c = ColorSpace { matrix, full_range }.coef();
+                    let (mut a, mut b) = (vec![0u8; w * 4], vec![0u8; w * 4]);
+                    yuv_row4::<0, 2>(&y, &u, &v, &mut a, c);
+                    yuv_row::<0, 2, 4>(&y, &u, &v, &mut b, c);
+                    assert_eq!(a, b, "RGBA largura {w}");
+                    yuv_row4::<2, 0>(&y, &u, &v, &mut a, c);
+                    yuv_row::<2, 0, 4>(&y, &u, &v, &mut b, c);
+                    assert_eq!(a, b, "BGRA largura {w}");
+                }
+            }
         }
     }
 

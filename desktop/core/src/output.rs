@@ -44,7 +44,16 @@ pub fn default_output_name() -> Option<String> {
     cpal::default_host().default_output_device().and_then(|d| d.name().ok())
 }
 
+/// Sem sessão por este tempo, as placas são pausadas (só tocariam silêncio).
+const IDLE_PAUSE_AFTER: Duration = Duration::from_secs(3);
+/// Período de checagem da thread de áudio (falhas, callback parado, sessão).
+const ACTIVE_TICK: Duration = Duration::from_millis(400);
+/// Período com a placa pausada: a sessão nova acorda a thread na hora ([`Cmd::Wake`]).
+const IDLE_TICK: Duration = Duration::from_secs(1);
+
 enum Cmd {
+    /// Só acorda a thread (sessão nova: religar a placa pausada).
+    Wake,
     Main(Option<String>),
     Monitor(Option<String>),
     Quit,
@@ -61,6 +70,11 @@ impl AudioEngine {
         let (tx, rx) = mpsc::channel::<Cmd>();
         let status: Arc<Mutex<AudioStatus>> = Default::default();
         let st = status.clone();
+        // sessão nova: acorda a thread para religar a placa na hora (sem esperar a checagem)
+        let wake = Mutex::new(tx.clone());
+        playout.set_stream_hook(Some(Box::new(move || {
+            let _ = wake.lock().send(Cmd::Wake);
+        })));
         let handle = thread::Builder::new()
             .name("bzmic-audio".into())
             .spawn(move || {
@@ -70,10 +84,17 @@ impl AudioEngine {
                 let mut want_main: Option<String> = None;
                 let mut want_monitor: Option<String> = None;
                 let mut retry_at: Option<Instant> = None;
+                // placas pausadas por falta de sessão (ver `IDLE_PAUSE_AFTER`)
+                let (mut main_paused, mut monitor_paused) = (false, false);
+                let mut idle_since: Option<Instant> = None;
+                let mut monitor_retry = false;
                 loop {
                     let mut reopen_main = false;
-                    let mut reopen_monitor = false;
-                    match rx.recv_timeout(Duration::from_millis(400)) {
+                    let mut reopen_monitor = std::mem::take(&mut monitor_retry);
+                    // pausado e sem nova tentativa pendente: nada a vigiar com pressa
+                    let tick = if main_paused && retry_at.is_none() { IDLE_TICK } else { ACTIVE_TICK };
+                    match rx.recv_timeout(tick) {
+                        Ok(Cmd::Wake) => {}
                         Ok(Cmd::Main(n)) => {
                             want_main = n;
                             reopen_main = true;
@@ -87,7 +108,8 @@ impl AudioEngine {
                     }
                     // falhas do stream (dispositivo removido) ou callback parado
                     if let Some((_, err, opened)) = &main {
-                        let stalled = opened.elapsed() > Duration::from_secs(3) && playout.since_last_render() > Duration::from_secs(3);
+                        // pausada de propósito, a placa não chama o callback: não é travamento
+                        let stalled = !main_paused && opened.elapsed() > Duration::from_secs(3) && playout.since_last_render() > Duration::from_secs(3);
                         if err.load(Relaxed) || stalled {
                             log::warn!("saída principal parou; reabrindo");
                             main = None;
@@ -110,6 +132,7 @@ impl AudioEngine {
                     }
                     if reopen_main {
                         main = None;
+                        main_paused = false;
                         retry_at = None;
                         if want_main.is_none() {
                             let mut g = st.lock();
@@ -140,6 +163,7 @@ impl AudioEngine {
                     }
                     if reopen_monitor {
                         monitor = None;
+                        monitor_paused = false;
                         playout.set_monitor(None);
                         let mut g = st.lock();
                         g.monitor = None;
@@ -158,7 +182,53 @@ impl AudioEngine {
                             }
                         }
                     }
+                    // sem sessão, a saída só tocaria silêncio: pausa as placas depois de um tempo
+                    // (o callback deixa de acordar a cada 5 ms) e religa quando uma sessão começa
+                    if playout.stream_wanted() {
+                        idle_since = None;
+                    } else if idle_since.is_none() {
+                        idle_since = Some(Instant::now());
+                    }
+                    let idle = idle_since.is_some_and(|t| t.elapsed() >= IDLE_PAUSE_AFTER);
+                    if let Some((s, _, opened)) = &mut main {
+                        if idle && !main_paused {
+                            match s.pause() {
+                                Ok(()) => {
+                                    log::info!("sem sessão: saída principal pausada");
+                                    main_paused = true;
+                                }
+                                // backend sem pausa: continua tocando silêncio, como antes
+                                Err(e) => log::debug!("saída principal não pausa: {e}"),
+                            }
+                        } else if !idle && main_paused {
+                            main_paused = false;
+                            match s.play() {
+                                Ok(()) => {
+                                    log::info!("sessão nova: saída principal religada");
+                                    // prazo novo para o detector de callback parado
+                                    *opened = Instant::now();
+                                }
+                                Err(e) => {
+                                    log::warn!("saída principal não religou ({e}); reabrindo");
+                                    main = None;
+                                    retry_at = Some(Instant::now());
+                                }
+                            }
+                        }
+                    }
+                    if let Some((s, _, _)) = &monitor {
+                        if idle && !monitor_paused {
+                            monitor_paused = s.pause().is_ok();
+                        } else if !idle && monitor_paused {
+                            monitor_paused = false;
+                            if s.play().is_err() {
+                                // reabre no próximo giro
+                                monitor_retry = true;
+                            }
+                        }
+                    }
                 }
+                playout.set_stream_hook(None);
                 playout.set_monitor(None);
                 drop(monitor);
                 drop(main);

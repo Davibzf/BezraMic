@@ -469,14 +469,34 @@ fn soft_clip(x: f32) -> f32 {
     }
 }
 
+/// Aviso de "vai chegar áudio" (veja [`Playout::set_stream_hook`]).
+type StreamHook = Box<dyn Fn() + Send + Sync>;
+
 pub struct Playout {
     state: Mutex<State>,
     pub stats: PlayoutStats,
+    /// Há uma sessão que vai mandar áudio (entre [`Playout::reset`] e [`Playout::stop`]). Sem
+    /// ela a saída só tocaria silêncio: o [`crate::output::AudioEngine`] pausa a placa e o
+    /// callback de áudio para de acordar 200 vezes por segundo.
+    stream_wanted: AtomicBool,
+    stream_hook: Mutex<Option<StreamHook>>,
 }
 
 impl Playout {
     pub fn new(fmt: StreamFormat, profile: LatencyProfile) -> Self {
-        Self { state: Mutex::new(State::new(fmt, profile)), stats: PlayoutStats::default() }
+        Self { state: Mutex::new(State::new(fmt, profile)), stats: PlayoutStats::default(), stream_wanted: AtomicBool::new(false), stream_hook: Mutex::new(None) }
+    }
+
+    /// Há uma sessão ativa que vai alimentar este motor (desde o último [`Playout::reset`], até
+    /// o [`Playout::stop`]). `false` = a saída só tocaria silêncio.
+    pub fn stream_wanted(&self) -> bool {
+        self.stream_wanted.load(Relaxed)
+    }
+
+    /// Função chamada a cada [`Playout::reset`] (sessão nova vai mandar áudio): o motor de saída
+    /// usa para religar a placa na hora, em vez de esperar a próxima checagem.
+    pub fn set_stream_hook(&self, hook: Option<StreamHook>) {
+        *self.stream_hook.lock() = hook;
     }
 
     /// Reinicia para um novo fluxo (nova conexão).
@@ -504,10 +524,15 @@ impl Playout {
         for a in [&self.stats.received, &self.stats.concealed, &self.stats.late, &self.stats.duplicates, &self.stats.underruns, &self.stats.dropped] {
             a.store(0, Relaxed);
         }
+        self.stream_wanted.store(true, Relaxed);
+        if let Some(h) = self.stream_hook.lock().as_ref() {
+            h();
+        }
     }
 
     /// Para de tocar (desconexão): esvazia o buffer.
     pub fn stop(&self) {
+        self.stream_wanted.store(false, Relaxed);
         let mut s = self.state.lock();
         s.clear();
         s.cur.fill(0.0);
@@ -698,6 +723,28 @@ impl MonitorSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `stream_wanted` acompanha a sessão (reset → stop) e o gancho avisa a cada sessão nova.
+    #[test]
+    fn stream_wanted_follows_session() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        let p = Playout::new(FMT, LatencyProfile::Ultra);
+        assert!(!p.stream_wanted());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        p.set_stream_hook(Some(Box::new(move || {
+            c2.fetch_add(1, Relaxed);
+        })));
+        p.reset(FMT);
+        assert!(p.stream_wanted());
+        assert_eq!(calls.load(Relaxed), 1);
+        p.stop();
+        assert!(!p.stream_wanted());
+        p.set_stream_hook(None);
+        p.reset(FMT);
+        assert_eq!(calls.load(Relaxed), 1);
+    }
 
     const N: usize = 480;
     const FMT: StreamFormat = StreamFormat { sample_rate: 48000, frame_samples: N };
