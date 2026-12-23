@@ -1,0 +1,242 @@
+// Ponte entre o motor (Rust) e a tela: `S` é o estado já pronto para mostrar (textos, classes,
+// listas), preenchido por src/ui.rs a partir do `Snapshot`; `A` são as ações da tela, tratadas
+// em Rust. A lógica de "o que mostrar" fica em src/view.rs (com testes), não aqui.
+
+export struct Opt {
+    value: string,
+    label: string,
+}
+
+export struct SegOpt {
+    value: string,
+    label: string,
+    icon: string,
+    enabled: bool,
+}
+
+// celular na lista do Wi-Fi ou do cabo
+export struct Device {
+    key: string,
+    name: string,
+    meta: string,
+    tag: string,
+    tag-warn: bool,
+    current: bool,
+    label: string,
+    primary: bool,
+    enabled: bool,
+    arrow: bool,
+}
+
+export struct Saved {
+    id: string,
+    name: string,
+    meta: string,
+}
+
+// pedaço da linha de detalhes do painel ao vivo (Wi-Fi · IP · 48 kHz…)
+export struct Part {
+    text: string,
+    icon: string,
+    mono: bool,
+}
+
+// número do painel (valor + unidade + cor: "" | good | warn | bad)
+export struct Stat {
+    label: string,
+    value: string,
+    unit: string,
+    cls: string,
+}
+
+export struct Toast {
+    id: int,
+    text: string,
+    // "" | ok | err
+    kind: string,
+}
+
+export global S {
+    // -------- geral
+    in property <string> platform: "windows";
+    in property <string> about: "";
+    in property <string> shortcut: "Ctrl + Shift + M";
+    in property <string> shortcut-warn: "";
+    in property <bool> auto-reconnect: true;
+    in property <bool> connect-on-start: true;
+    in property <bool> start-minimized;
+    in property <bool> close-to-tray: true;
+    in property <[Toast]> toasts;
+
+    // -------- atualização
+    in property <bool> upd-show;
+    // "" | ready | error
+    in property <string> upd-kind;
+    // download | spin | ready | error
+    in property <string> upd-icon: "download";
+    in property <string> upd-title;
+    in property <string> upd-ver;
+    in property <string> upd-sub;
+    in property <bool> upd-progress-show;
+    in property <float> upd-progress;
+    in property <string> upd-pct;
+    in property <string> upd-action;
+    in property <bool> uo-show;
+    in property <string> uo-ver;
+
+    // -------- conexão
+    in-out property <string> tab: "wifi";
+    in property <[Device]> discovered;
+    in property <[Device]> usb;
+    in property <bool> adb-missing;
+    in property <string> usb-empty-text: "Conecte o celular no cabo USB.";
+    in property <[Saved]> saved;
+    in property <bool> connect-busy;
+
+    // -------- painel ao vivo
+    // idle | connecting | connected | reconnecting | error
+    in property <string> status: "idle";
+    in property <bool> hero-muted;
+    in property <string> pill: "Desconectado";
+    in property <string> hero-title: "Nenhum celular conectado";
+    in property <[Part]> hero-sub;
+    in property <bool> muted;
+    in property <string> mute-tip;
+    in property <bool> show-disconnect;
+    in property <string> viz-text: "O áudio do celular aparece aqui ao vivo.";
+    in property <bool> viz-warn;
+    in property <[float]> wave;
+    in property <float> vu;
+    in property <float> peak;
+    in property <float> lvl;
+    in property <[Stat]> stats;
+
+    // -------- câmera
+    in property <string> cam-mode: "audio";
+    in property <[SegOpt]> mode-options;
+    in property <string> cam-badge: "Só áudio";
+    in property <string> cam-badge-cls;
+    in property <bool> cam-callout-show;
+    in property <string> cam-callout-cls;
+    in property <string> cam-callout-title;
+    in property <string> cam-callout-text;
+    in property <string> cam-callout-action;
+    in property <[Opt]> cameras;
+    in property <string> camera-id;
+    in property <bool> cameras-enabled;
+    in property <[SegOpt]> res-options;
+    in property <string> resolution: "720p";
+    in property <[SegOpt]> fps-options;
+    in property <string> fps: "30";
+    in property <[SegOpt]> mirror-options;
+    in property <string> mirror: "auto";
+    in property <[Opt]> quality-options;
+    in property <string> quality: "0";
+    in property <bool> torch-visible;
+    in property <bool> torch;
+    in property <bool> av-sync;
+    in property <string> av-sync-hint: "Atrasa a Bezra Cam para a boca casar com a voz do microfone.";
+    in property <bool> preview-visible: true;
+    in property <bool> preview-overlay: true;
+    // hidden | live | off
+    in property <string> preview-state: "off";
+    in property <string> preview-msg: "A imagem da câmera aparece aqui.";
+    in property <image> preview-image;
+    in property <[Stat]> preview-ov;
+    in property <string> preview-path;
+    in property <bool> vcam-on;
+    in property <bool> vcam-toggle-enabled: true;
+    in property <string> vcam-status: "Desligada";
+    in property <string> vcam-status-cls;
+    in property <styled-text> vcam-hint;
+    in property <bool> vcam-cmd-show;
+    in property <string> vcam-cmd;
+    in property <bool> vcam-row-show;
+    in property <string> vcam-size: "720";
+    in property <bool> vcam-install-show;
+
+    // -------- microfone virtual
+    in property <string> out-badge: "—";
+    in property <string> out-badge-cls;
+    in property <[Opt]> outputs;
+    in property <string> output;
+    in property <bool> cable-show;
+    in property <string> cable-title;
+    in property <styled-text> cable-text;
+    in property <string> cable-action;
+    in property <bool> cable-action-enabled: true;
+    in property <bool> cable-action-ext;
+    in property <styled-text> out-hint;
+    in property <string> noise: "normal";
+    in property <string> noise-hint;
+    in property <string> noise-val;
+    in property <float> gain;
+    in property <string> gain-label: "0 dB";
+    in property <string> latency: "balanced";
+    in property <bool> monitor-on;
+    in property <[Opt]> monitors;
+    in property <string> monitor;
+
+    // -------- PIN
+    in-out property <bool> pin-open;
+    in property <string> pin-desc;
+    // muda a cada pedido de PIN: a tela limpa os dígitos e foca a caixa
+    in property <int> pin-serial;
+}
+
+export global A {
+    // janela
+    callback minimize();
+    callback close();
+    callback toggle-theme();
+    // conexão
+    callback tab-changed(string);
+    callback connect-wifi(string);
+    callback connect-usb(string);
+    callback connect-manual(string, string);
+    callback refresh-usb();
+    callback forget(string);
+    callback open-platform-tools();
+    // painel
+    callback toggle-mute();
+    callback disconnect();
+    callback update-action();
+    // saída
+    callback set-output(string);
+    callback cable-action();
+    callback set-noise(string);
+    callback set-gain(float, bool);
+    callback set-latency(string);
+    callback set-monitor(bool, string);
+    // câmera
+    callback set-mode(string);
+    callback set-camera(string);
+    callback set-resolution(string);
+    callback set-fps(string);
+    callback set-quality(string);
+    callback set-mirror(string);
+    callback set-torch(bool);
+    callback set-av-sync(bool);
+    callback toggle-preview();
+    callback toggle-overlay();
+    callback cam-callout-action();
+    callback set-vcam(bool);
+    callback set-vcam-size(string);
+    callback install-vcam();
+    callback copy-vcam-cmd();
+    // a área da prévia mudou de tamanho (pixels lógicos)
+    callback preview-size(length, length);
+    // ajustes
+    callback set-pref(string, bool);
+    callback open-site();
+    callback open-slint();
+    callback open-logs();
+    callback quit();
+    // PIN
+    callback pin-submit(string);
+    callback pin-cancel();
+    // utilitário: só dígitos, no máximo `n`
+    pure callback digits(string, int) -> string;
+    // utilitário: o caractere na posição `i` ("" fora do texto)
+    pure callback char-at(string, int) -> string;
+}

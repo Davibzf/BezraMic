@@ -1,0 +1,86 @@
+// Sistema visual Bezratech (coral · creme · carvão; Sora · Onest · JetBrains Mono),
+// as mesmas variáveis do styles.css da 1.3.x.
+
+import "../fonts/Onest.ttf";
+import "../fonts/Sora.ttf";
+import "../fonts/JetBrainsMono.ttf";
+
+export global T {
+    // tema escuro (padrão) ou claro: definido pelo Rust a partir das preferências
+    in-out property <bool> dark: true;
+
+    // paleta fixa
+    out property <color> coral-300: #E3A58F;
+    out property <color> coral-400: #D98A6F;
+    out property <color> coral-500: #CC785C;
+    out property <color> coral-600: #9C5038;
+    out property <color> coral-700: #8E4630;
+    out property <color> cream-50: #FAF9F5;
+    out property <color> cream-200: #EFE9DE;
+    out property <color> cream-300: #E8E0D2;
+    out property <color> cream-400: #E6DFD8;
+    out property <color> cream-500: #D6CCBC;
+    out property <color> charcoal-900: #141413;
+    out property <color> charcoal-850: #181715;
+    out property <color> charcoal-800: #1F1E1B;
+    out property <color> charcoal-750: #252320;
+    out property <color> charcoal-700: #2E2C28;
+    out property <color> charcoal-600: #3D3D3A;
+    out property <color> stone-500: #625F59;
+    out property <color> stone-400: #8E8B82;
+    out property <color> stone-300: #A09D96;
+    out property <color> success: #5DB872;
+    out property <color> warning: #D4A017;
+    out property <color> error: #D86A6A;
+    out property <color> close-hover: #B03C3C;
+
+    // superfície do "tile" escuro (igual nos dois temas)
+    out property <color> hero-bg: charcoal-850;
+    out property <color> hero-border: #34312C;
+    out property <color> hero-text: cream-50;
+    out property <color> hero-muted: stone-300;
+    out property <color> hero-raised: charcoal-750;
+    out property <color> good-text: #9BDDAA;
+    out property <color> warn-text: #E9C46A;
+    out property <color> bad-text: #F0A3A3;
+
+    // cores que mudam com o tema
+    out property <color> bg: dark ? charcoal-900 : cream-50;
+    out property <color> card: dark ? charcoal-800 : cream-200;
+    out property <color> card-2: dark ? charcoal-750 : cream-300;
+    out property <color> input: dark ? charcoal-900 : #FFFFFF;
+    out property <color> border: dark ? #2F2D29 : cream-400;
+    out property <color> border-strong: dark ? #3B3833 : cream-500;
+    out property <color> text: dark ? cream-50 : charcoal-900;
+    out property <color> text-body: dark ? #D8D3C9 : charcoal-600;
+    out property <color> muted: dark ? stone-300 : stone-500;
+    out property <color> subtle: stone-400;
+    out property <color> accent-text: dark ? coral-400 : coral-600;
+    out property <color> wash: dark ? #FAF9F50D : #1414130D;
+    out property <color> seg-active: dark ? charcoal-700 : card-2;
+    out property <color> modal-card: dark ? card : cream-50;
+    out property <color> shadow: dark ? #00000073 : #1414132E;
+
+    // fontes e cantos
+    out property <string> font-display: "Sora";
+    out property <string> font-sans: "Onest";
+    out property <string> font-mono: "JetBrains Mono";
+    out property <length> r-xs: 5px;
+    out property <length> r-sm: 8px;
+    out property <length> r-md: 11px;
+    out property <length> r-lg: 18px;
+    out property <length> r-xl: 28px;
+
+    // tempo das animações de fundo (pulsos, radar, girar): avançado pelo Rust a ~12 Hz só
+    // enquanto há algo animado à mostra e a janela está visível. Parado = nada é redesenhado.
+    in property <float> t: 0;
+
+    // 0 → 1 → 0 suave, com período `p` segundos
+    public pure function wave(p: float) -> float {
+        return 0.5 - 0.5 * cos(360deg * mod(t, p) / p);
+    }
+    // 0 → 1 (dente de serra), com período `p` segundos
+    public pure function saw(p: float) -> float {
+        return mod(t, p) / p;
+    }
+}

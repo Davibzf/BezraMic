@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "src-tauri", "vcam"]
+members = ["core", "app", "vcam"]
 
 [workspace.package]
 version = "1.3.6"

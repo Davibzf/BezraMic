@@ -1,0 +1,43 @@
+// Ícones de traço (viewBox 24 × 24), os mesmos SVG da interface 1.3.x.
+// Gerado a partir da lista de símbolos de desktop/ui/index.html (círculos e retângulos
+// convertidos em caminhos).
+
+export component Icon inherits Path {
+    in property <string> name;
+    in property <length> size: 18px;
+    in property <brush> color: black;
+    in property <float> weight: 1.5;
+    width: self.size;
+    height: self.size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: self.color;
+    stroke-width: self.weight * self.size / 24;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    commands:
+        self.name == "wifi" ? "M5 12.55a11 11 0 0 1 14 0M8.5 16.1a6 6 0 0 1 7 0M2 8.8a16 16 0 0 1 20 0M11.4 19.5a0.6 0.6 0 1 0 1.2 0a0.6 0.6 0 1 0 -1.2 0" :
+        self.name == "usb" ? "M12 2v15M12 2l-2.5 3M12 2l2.5 3M7 9v3l5 3M17 7v4l-5 3M9.5 19.5a2.5 2.5 0 1 0 5.0 0a2.5 2.5 0 1 0 -5.0 0M5.9 7h2.2a0.4 0.4 0 0 1 0.4 0.4v1.4000000000000001a0.4 0.4 0 0 1 -0.4 0.4h-2.2a0.4 0.4 0 0 1 -0.4 -0.4v-1.4000000000000001a0.4 0.4 0 0 1 0.4 -0.4zM15.8 6a1.2 1.2 0 1 0 2.4 0a1.2 1.2 0 1 0 -2.4 0" :
+        self.name == "phone" ? "M8.5 2.5h7.0a2.5 2.5 0 0 1 2.5 2.5v14.0a2.5 2.5 0 0 1 -2.5 2.5h-7.0a2.5 2.5 0 0 1 -2.5 -2.5v-14.0a2.5 2.5 0 0 1 2.5 -2.5zM10.5 18.5h3" :
+        self.name == "mic" ? "M12 2.5h0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h0a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3zM5 11a7 7 0 0 0 14 0M12 18v3.5M8.5 21.5h7" :
+        self.name == "mic-off" ? "M15 9.3V5.5a3 3 0 0 0-5.7-1.3M9 9v2.5a3 3 0 0 0 5 2.2M5 11a7 7 0 0 0 11.7 5.2M19 11a7 7 0 0 1-.6 2.8M12 18v3.5M8.5 21.5h7M3 3l18 18" :
+        self.name == "settings" ? "M4 7h10M18 7h2M4 17h2M10 17h10M14 7a2 2 0 1 0 4 0a2 2 0 1 0 -4 0M6 17a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" :
+        self.name == "x" ? "M6 6l12 12M18 6L6 18" :
+        self.name == "minus" ? "M6 12h12" :
+        self.name == "moon" ? "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" :
+        self.name == "sun" ? "M8 12a4 4 0 1 0 8 0a4 4 0 1 0 -8 0M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" :
+        self.name == "refresh" ? "M20 11a8 8 0 0 0-14.6-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.6 4.5L20 16M20 20v-4h-4" :
+        self.name == "arrow" ? "M5 12h14M13 6l6 6-6 6" :
+        self.name == "check" ? "M5 12.5l4.5 4.5L19 7.5" :
+        self.name == "camera" ? "M4.7 6.5h8.6a2.2 2.2 0 0 1 2.2 2.2v6.6a2.2 2.2 0 0 1 -2.2 2.2h-8.6a2.2 2.2 0 0 1 -2.2 -2.2v-6.6a2.2 2.2 0 0 1 2.2 -2.2zM15.5 10.5l5-3v9l-5-3" :
+        self.name == "eye" ? "M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zM9.2 12a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0 -5.6 0" :
+        self.name == "eye-off" ? "M10.6 6A10.6 10.6 0 0 1 12 5.5c6.4 0 10 6.5 10 6.5a17 17 0 0 1-2.6 3.4M6.6 6.9C3.7 8.6 2 12 2 12s3.6 6.5 10 6.5a9.6 9.6 0 0 0 4.6-1.2M9.9 9.9a2.8 2.8 0 0 0 4 4M3 3l18 18" :
+        self.name == "copy" ? "M10.5 8.5h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2zM15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3" :
+        self.name == "battery" ? "M4.5 7h13a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-13a2 2 0 0 1 -2 -2v-6a2 2 0 0 1 2 -2zM22 10.5v3" :
+        self.name == "download" ? "M12 4v11M7 10l5 5 5-5M5 20h14" :
+        self.name == "spin" ? "M21 12a9 9 0 1 1-6.2-8.55" :
+        self.name == "ready" ? "M20 6 9 17l-5-5" :
+        self.name == "error" ? "M12 8v5M12 16.5h.01M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" :
+        "";
+}

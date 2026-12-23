@@ -1,0 +1,40 @@
+[package]
+name = "bezra-mic"
+description = "Bezra Mic — use o celular como microfone e webcam do PC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "bezra-mic"
+path = "src/main.rs"
+
+[build-dependencies]
+slint-build = "1.19"
+# ícone, versão e manifesto do .exe no Windows
+winresource = "0.1"
+
+[dependencies]
+bezra-mic-core = { path = "../core" }
+# Interface nativa: só o renderizador por software (sem OpenGL/placa de vídeo) e o backend winit.
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "software-renderer-path", "system-tray", "unstable-winit-030"] }
+global-hotkey = "0.8"
+interprocess = { version = "2", default-features = false }
+open = "5"
+dirs = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+parking_lot = "0.12"
+log = "0.4"
+env_logger = "0.11"
+ureq = { version = "2", features = ["json", "native-certs"] }
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+slint = { version = "1.19", default-features = false, features = ["backend-winit-x11", "backend-winit-wayland"] }
+
+[target.'cfg(windows)'.dependencies]
+bezra-mic-vcam = { path = "../vcam" }

@@ -62,6 +62,8 @@ pub struct Settings {
     pub preview_overlay: bool,
     /// Prévia da câmera visível na janela.
     pub preview_visible: bool,
+    /// Versão do app na última vez que abriu (aviso "atualizado para a versão X").
+    pub last_version: Option<String>,
 }
 
 impl Default for Settings {
@@ -95,6 +97,7 @@ impl Default for Settings {
             vcam_height: 720,
             preview_overlay: true,
             preview_visible: true,
+            last_version: None,
         }
     }
 }

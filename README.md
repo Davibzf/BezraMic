@@ -18,7 +18,7 @@ Dois apps que trabalham juntos:
 
 | | Plataforma | Tecnologia |
 |---|---|---|
-| **Bezra Mic para PC** | Windows 10/11 (também Linux e macOS) | Rust + Tauri 2, interface em HTML/CSS/JS puro |
+| **Bezra Mic para PC** | Windows 10/11 (também Linux e macOS) | Rust, interface nativa em [Slint](https://slint.dev) (sem navegador embutido) |
 | **Bezra Mic para Android** | Android 8.0+ | Kotlin + Jetpack Compose |
 
 O celular captura a voz (e, desde a 1.3.0, a imagem da câmera) e transmite ao vivo para o PC; o PC entrega o
@@ -55,7 +55,7 @@ modos Áudio, Câmera ou Áudio + Câmera · Wi-Fi ou cabo USB · **redução de
 
 Por que um driver à parte? Criar um microfone no Windows exige um driver de kernel assinado digitalmente.
 O VB-CABLE é o padrão de mercado, gratuito e assinado. A licença não permite embuti-lo no instalador, então o
-Bezra Mic o baixa do site oficial na hora de instalar (`desktop/src-tauri/resources/windows/install-virtual-mic.ps1`).
+Bezra Mic o baixa do site oficial na hora de instalar (`desktop/app/resources/windows/install-virtual-mic.ps1`).
 
 ## Câmera / webcam
 
@@ -209,11 +209,10 @@ O GitHub Actions (`.github/workflows/build.yml`) gera tudo a cada push:
 | `BezraMic-macOS.dmg` | macOS (beta, universal) |
 | `SHA256SUMS.txt` | somas SHA-256 de todos os arquivos (`sha256sum -c SHA256SUMS.txt`) |
 
-Quando a versão em `desktop/src-tauri/tauri.conf.json` ainda não tem Release, o envio para `main` publica uma
+Quando a versão em `desktop/Cargo.toml` (`[workspace.package]`) ainda não tem Release, o envio para `main` publica uma
 (`v<versão>`) com esses nomes fixos. Para lançar uma nova:
 
-1. suba a mesma versão em `desktop/src-tauri/tauri.conf.json`, `desktop/Cargo.toml` (`[workspace.package]`) e
-   `versionName` no Android, e aumente o `versionCode`;
+1. suba a mesma versão em `desktop/Cargo.toml` (`[workspace.package]`) e `versionName` no Android, e aumente o `versionCode`;
 2. em [`CHANGELOG.md`](CHANGELOG.md), troque `[Não lançado]` por `[X.Y.Z] - AAAA-MM-DD`: essa seção vira as notas da Release;
 3. envie para `main`.
 
@@ -246,8 +245,9 @@ O site de apresentação e download fica no repositório próprio
 ```bash
 # PC
 cd desktop
-npm install
-npx tauri dev                    # app em modo dev
+cargo run -p bezra-mic           # app em modo dev
+BZMIC_DEMO=connected cargo run -p bezra-mic   # interface com dados fictícios (sem celular)
+cargo test --workspace           # testes (núcleo, app, câmera virtual)
 cargo test -p bezra-mic-core     # testes do núcleo (protocolo, jitter buffer, deriva, ponta a ponta)
 cargo run -p bezra-mic-core --example fake_phone -- 123456   # celular simulado na rede
 
@@ -258,17 +258,25 @@ cd android
 ./gradlew recordRoborazziDebug   # capturas de tela da interface (app/build/outputs/roborazzi)
 ```
 
-Abrir `desktop/ui/index.html` direto no navegador mostra a interface em modo demonstração
-(`?demo=connected`, `?demo=nocable`, `?demo=light`).
+O modo demonstração (`BZMIC_DEMO=connected | idle | nocable | light | badpin`) mostra a interface com dados
+fictícios; `BZMIC_UPDATE`, `BZMIC_VIDEO`, `BZMIC_PLATFORM` e `BZMIC_OPEN` escolhem o resto da tela (lista em
+`desktop/app/src/demo.rs`).
+
+No Linux, compilar pede `sudo apt install build-essential pkg-config libfontconfig1-dev libasound2-dev`. Para
+rodar: `libfontconfig1`, `libasound2`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libxcursor1`, `libxi6` (X11) ou
+`libwayland-client0`/`libwayland-cursor0` (Wayland) — já vêm em qualquer desktop; não precisa mais do WebKitGTK.
+
+A interface usa o [Slint](https://slint.dev) sob a licença *Royalty-free* (créditos na tela de Preferências).
 
 ### Estrutura
 
 ```
 desktop/
   core/        núcleo Rust: protocolo, autenticação, sessão, jitter buffer/PLC/deriva, saída de áudio, descoberta, ADB
-  src-tauri/   app Tauri: orquestração, bandeja, atalho global, preferências
+  app/         app do PC: motor (orquestração, preferências, atualização), bandeja, atalho global
+    ui/        interface Slint (.slint), compilada para Rust no build
+    fonts/     Sora, Onest e JetBrains Mono (embutidas no executável)
   vcam/        câmera virtual Bezra Cam (DirectShow no Windows, v4l2loopback no Linux)
-  ui/          interface (HTML/CSS/JS, fontes Sora/Onest/JetBrains Mono embutidas)
 android/
   app/src/main/java/br/com/bezratech/mic/
     audio/     captura (AudioRecord, 48 kHz, quadros de 10 ms)

@@ -59,13 +59,16 @@ pub static BROWSER_GATE: Gate = Gate::new(Duration::from_secs(10));
 pub static UPDATE_CLICK_GATE: Gate = Gate::new(Duration::from_secs(3));
 
 /// Abre `url` no navegador respeitando a trava: chamadas repetidas são ignoradas em silêncio.
-pub fn open_in_browser(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
+pub fn open_in_browser(url: &str) -> Result<(), String> {
     if !BROWSER_GATE.try_pass() {
         log::warn!("abertura de navegador ignorada (repetida em menos de 10 s): {url}");
         return Ok(());
     }
-    use tauri_plugin_opener::OpenerExt;
-    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+    // só endereços HTTPS fixos do próprio app chegam aqui (ver `ui::open_link`)
+    if !url.starts_with("https://") {
+        return Err("endereço inválido".into());
+    }
+    open::that_detached(url).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone)]
