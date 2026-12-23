@@ -9,7 +9,7 @@ function Note([string] $t, [string] $m) { Write-Output "::notice title=$t::$(Esc
 function Fail([string] $t, [string] $m) { Write-Output "::error title=$t::$(Esc $m)"; $script:failed = $true }
 function Machine-Reg { (Get-ItemProperty "HKLM:\SOFTWARE\Classes\CLSID\$Clsid\InprocServer32" -ErrorAction SilentlyContinue).'(default)' }
 
-$setup = Get-ChildItem desktop/target/release/bundle/nsis/*.exe | Select-Object -First 1
+$setup = Get-Item dist/BezraMic-Windows-Setup.exe
 $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru
 if (-not $p.WaitForExit(600000)) { $p.Kill(); Fail 'Instalador' 'instalação silenciosa não terminou em 10 min'; exit 1 }
 Note 'Instalador' "código $($p.ExitCode)"

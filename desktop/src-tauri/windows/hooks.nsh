@@ -1,6 +1,7 @@
-; Ganchos do instalador NSIS do Bezra Mic (Tauri).
+; Ganchos do instalador NSIS do Bezra Mic, incluídos por desktop/packaging/windows/installer.nsi
+; (os mesmos nomes de macro do Tauri, que gerava o instalador até a 1.3.6).
 ;
-; O instalador é por usuário (installMode currentUser: roda sem privilégios de administrador).
+; O instalador é por usuário (roda sem privilégios de administrador).
 ; Os passos que precisam de administrador pedem a permissão do Windows (UAC) só para eles.
 
 ; Câmera virtual "Bezra Cam" (filtro DirectShow; ver desktop/vcam).

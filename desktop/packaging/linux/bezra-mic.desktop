@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Bezra Mic
+GenericName=Microfone e webcam pelo celular
+Comment=Use o celular como microfone e webcam do PC
+Exec=bezra-mic
+Icon=bezra-mic
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+Keywords=microfone;webcam;celular;android;câmera;áudio;
+StartupWMClass=bezra-mic
+StartupNotify=true

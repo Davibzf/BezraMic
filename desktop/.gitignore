@@ -3,3 +3,5 @@ node_modules/
 src-tauri/gen/
 src-tauri/resources/adb/*.exe
 src-tauri/resources/adb/*.dll
+app/resources/adb/*.exe
+app/resources/adb/*.dll
