@@ -21,6 +21,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pacotes de desenvolvimento para compilar o app do PC no Linux (interface nativa Slint/winit:
+  # X11, Wayland, teclado, fontes e OpenGL; ALSA do cpal; GTK/appindicator/xdo só se a bandeja do
+  # sistema os usar). Usado nos jobs core e linux.
+  LINUX_BUILD_DEPS: >-
+    libasound2-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev
+    libwayland-dev libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev
+    libegl1-mesa-dev libgl1-mesa-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
 
 concurrency:
   group: build-${{ github.ref }}
@@ -45,7 +52,9 @@ jobs:
           workspaces: desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Dependências do sistema
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+        run: |
+          # shellcheck disable=SC2086 # lista de pacotes: a separação por espaços é proposital
+          sudo apt-get update && sudo apt-get install -y $LINUX_BUILD_DEPS
       - name: Testes
         working-directory: desktop
         run: cargo test -p bezra-mic-core
@@ -202,11 +211,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -216,9 +220,9 @@ jobs:
         shell: pwsh
         run: |
           $errs = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/desktop/src-tauri/resources/windows/install-virtual-mic.ps1", [ref]$null, [ref]$errs) | Out-Null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/desktop/app/resources/windows/install-virtual-mic.ps1", [ref]$null, [ref]$errs) | Out-Null
           if ($errs) { $errs | ForEach-Object { Write-Output "::error::$($_.ToString())" }; exit 1 }
-          powershell.exe -NoProfile -Command "`$e=`$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$PWD\desktop\src-tauri\resources\windows\install-virtual-mic.ps1',[ref]`$null,[ref]`$e); if (`$e) { exit 1 }"
+          powershell.exe -NoProfile -Command "`$e=`$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$PWD\desktop\app\resources\windows\install-virtual-mic.ps1',[ref]`$null,[ref]`$e); if (`$e) { exit 1 }"
       - name: ADB oficial (conexão por cabo USB)
         shell: pwsh
         run: |
@@ -239,29 +243,30 @@ jobs:
             Write-Output "::error::Assinatura do adb.exe inválida ($($sig.Status); $($sig.SignerCertificate.Subject))"
             exit 1
           }
-          Copy-Item "$pt/adb.exe", "$pt/AdbWinApi.dll", "$pt/AdbWinUsbApi.dll" desktop/src-tauri/resources/adb/
+          Copy-Item "$pt/adb.exe", "$pt/AdbWinApi.dll", "$pt/AdbWinUsbApi.dll" desktop/app/resources/adb/
       - name: Câmera virtual (DLL da Bezra Cam)
         shell: pwsh
         run: ./desktop/vcam/ci/build-dll.ps1
       - name: Build
         working-directory: desktop
-        run: |
-          npm ci
-          npx tauri build
+        run: cargo build --release -p bezra-mic
+      - name: Instalador (NSIS, nome fixo dos links do site)
+        shell: pwsh
+        # Só o instalador NSIS por usuário é publicado (desktop/packaging/windows/installer.nsi):
+        # mesmos caminhos e chaves da 1.3.6, para atualizar por cima, e os ganchos do VB-CABLE e da
+        # Bezra Cam (desktop/app/windows/hooks.nsh).
+        run: ./desktop/packaging/windows/build-installer.ps1 -Binary desktop/target/release/bezra-mic.exe -Out dist/BezraMic-Windows-Setup.exe
       - name: Instalador (teste silencioso da câmera virtual)
         if: startsWith(github.ref, 'refs/heads/feat/')
         shell: pwsh
         env:
           BEZRA_INSTALLER_SKIP_VMIC: "1"
         run: ./desktop/vcam/ci/test-installer.ps1
-      - name: Nomes fixos (links do site)
+      - name: Instalador (instalação limpa e atualização por cima da 1.3.6)
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force dist | Out-Null
-          # Só o instalador NSIS é publicado. O MSI (por máquina) conflita com o atualizador NSIS (por
-          # usuário) e não roda os ganchos do NSIS (VB-CABLE, registro da Bezra Cam).
-          Copy-Item (Get-ChildItem desktop/target/release/bundle/nsis/*.exe | Select-Object -First 1).FullName dist/BezraMic-Windows-Setup.exe
+        env:
+          BEZRA_INSTALLER_SKIP_VMIC: "1"
+        run: ./desktop/packaging/windows/test-installer.ps1 -Setup dist/BezraMic-Windows-Setup.exe -Binary desktop/target/release/bezra-mic.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BezraMic-Windows
@@ -326,28 +331,29 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Dependências
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libxdo-dev
+        # dpkg-dev: dpkg-shlibdeps (dependências do .deb); squashfs-tools: mksquashfs (AppImage)
+        run: |
+          # shellcheck disable=SC2086 # lista de pacotes: a separação por espaços é proposital
+          sudo apt-get update && sudo apt-get install -y $LINUX_BUILD_DEPS dpkg-dev squashfs-tools
       - name: Build
         working-directory: desktop
+        run: cargo build --release -p bezra-mic
+      - name: Pacotes (nomes fixos dos links do site)
         run: |
-          npm ci
-          npx tauri build --bundles deb,appimage
-      - name: Nomes fixos (links do site)
-        run: |
-          mkdir -p dist
-          cp desktop/target/release/bundle/deb/*.deb dist/BezraMic-Linux.deb
-          cp desktop/target/release/bundle/appimage/*.AppImage dist/BezraMic-Linux.AppImage
+          desktop/packaging/linux/build-deb.sh desktop/target/release/bezra-mic dist/BezraMic-Linux.deb
+          desktop/packaging/linux/build-appimage.sh desktop/target/release/bezra-mic dist/BezraMic-Linux.AppImage
+      - name: Testar os pacotes (instalação e atualização por cima da 1.3.6)
+        env:
+          # .deb da Release v1.3.6 (o pacote do Tauri), conferido por SHA-256
+          OLD_DEB_URL: https://github.com/Davibzf/BezraMic/releases/download/v1.3.6/BezraMic-Linux.deb
+          OLD_DEB_SHA256: 2a2a1fc4a976601451d98dcf04011764357ba3bc9f3239557c7a18fb61eb6dd5
+        run: desktop/packaging/linux/test-packages.sh dist/BezraMic-Linux.deb dist/BezraMic-Linux.AppImage desktop/target/release/bezra-mic
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BezraMic-Linux
@@ -365,11 +371,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -377,15 +378,13 @@ jobs:
         with:
           workspaces: desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build (universal)
+      - name: Build (Intel e Apple Silicon)
         working-directory: desktop
         run: |
-          npm ci
-          npx tauri build --target universal-apple-darwin --bundles dmg
-      - name: Nome fixo (links do site)
-        run: |
-          mkdir -p dist
-          cp desktop/target/universal-apple-darwin/release/bundle/dmg/*.dmg dist/BezraMic-macOS.dmg
+          cargo build --release -p bezra-mic --target x86_64-apple-darwin
+          cargo build --release -p bezra-mic --target aarch64-apple-darwin
+      - name: Bezra Mic.app universal e .dmg (nome fixo dos links do site)
+        run: desktop/packaging/macos/build-macos.sh dist/BezraMic-macOS.dmg
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BezraMic-macOS
@@ -394,7 +393,7 @@ jobs:
           path: dist/*
 
   release:
-    # Publica uma Release quando a versão do app (desktop/src-tauri/tauri.conf.json) ainda não tem uma:
+    # Publica uma Release quando a versão do app (desktop/Cargo.toml, [workspace.package]) ainda não tem uma:
     # basta subir a versão e enviar para main. Uma tag v* enviada à mão também publica.
     name: Publicar release
     # Obrigatórios: testes (core, vcam), Android, Windows e Linux. O macOS (beta) é opcional: se
@@ -426,8 +425,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          # A versão do app é a de desktop/Cargo.toml ([workspace.package]), a mesma de todos os crates.
+          cargo=$(awk '/^\[/ { sec = $0; next } sec == "[workspace.package]" && /^version *=/ { gsub(/[" ]/, "", $0); sub(/^version=/, ""); print; exit }' desktop/Cargo.toml)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAG="${GITHUB_REF#refs/tags/}"; else
-            TAG="v$(jq -r .version desktop/src-tauri/tauri.conf.json)"; fi
+            TAG="v$cargo"; fi
           # Só aceita tags no formato vX.Y.Z (com sufixo opcional): o valor vai para nomes e comandos.
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Versão inválida: $TAG"; exit 1
@@ -440,16 +441,14 @@ jobs:
           fi
 
           # Conferência antes de publicar: a mesma versão em todo lugar, versionCode crescente e
-          # seção no CHANGELOG. (desktop/package.json não entra: a versão dele não é usada.)
+          # seção no CHANGELOG. Versão: desktop/Cargo.toml == versionName do Android == tag.
           ver="${TAG#v}"
           ok=true
-          tauri=$(jq -r .version desktop/src-tauri/tauri.conf.json)
-          cargo=$(awk '/^\[/ { sec = $0; next } sec == "[workspace.package]" && /^version *=/ { gsub(/[" ]/, "", $0); sub(/^version=/, ""); print; exit }' desktop/Cargo.toml)
           gradle=android/app/build.gradle.kts
           vname=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$gradle" | head -1)
           vcode=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$gradle" | head -1)
-          echo "tag=$ver tauri.conf.json=$tauri Cargo.toml=$cargo versionName=$vname versionCode=$vcode"
-          for pair in "tauri.conf.json:$tauri" "desktop/Cargo.toml:$cargo" "versionName (Android):$vname"; do
+          echo "tag=$ver Cargo.toml=$cargo versionName=$vname versionCode=$vcode"
+          for pair in "desktop/Cargo.toml:$cargo" "versionName (Android):$vname"; do
             if [ "${pair#*:}" != "$ver" ]; then
               echo "::error::Versão de ${pair%%:*} (${pair#*:}) diferente da tag ($ver)"; ok=false
             fi
