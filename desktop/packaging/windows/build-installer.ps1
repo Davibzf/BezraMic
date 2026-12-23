@@ -16,6 +16,8 @@ $root = (Resolve-Path (Join-Path $desktop '..')).Path
 if (-not $Binary) { $Binary = Join-Path $desktop 'target\release\bezra-mic.exe' }
 if (-not $Out) { $Out = Join-Path $root 'dist\BezraMic-Windows-Setup.exe' }
 if (-not (Test-Path $Binary)) { throw "binário não encontrado: $Binary" }
+# caminho absoluto: o makensis resolve OutFile relativo à pasta do .nsi, não à pasta atual
+$Out = [System.IO.Path]::GetFullPath($Out, (Get-Location).Path)
 
 # Versão: [workspace.package] de desktop/Cargo.toml
 $version = $null
