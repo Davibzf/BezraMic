@@ -10,6 +10,19 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+## [1.4.0] - 2026-12-23
+
+### Melhorado
+- **App do PC muito mais leve: interface nativa, sem navegador embutido.** A janela agora é desenhada pelo próprio app (Rust + Slint), num único processo, no lugar da página web dentro do WebView2/WebKit. Na mesma medição, o app parado na tela inicial foi de **478 MB em 3 processos para 29 MB em 1 processo**; na bandeja fica perto de zero de processador, e minimizado não desenha nada.
+- O app não depende mais do WebView2 no Windows nem do WebKitGTK no Linux.
+- **Menos processador sem celular conectado**: a placa de som pausa enquanto não há sessão e as tarefas internas acordam ~20× menos (de ~205 para ~11 vezes por segundo).
+- **Câmera mais leve**: a conversão de imagem para a prévia ficou ~3× mais rápida e o decodificador H.264 agora é compilado com assembly (~1,8× mais rápido).
+- Instaladores próprios (Windows, Linux e macOS): a atualização da 1.3.6 instala por cima, na mesma pasta, mantendo pareamentos, ajustes e atalhos.
+
+### Notas
+- A interface usa o [Slint](https://slint.dev) (licença royalty-free; crédito "Feito com Slint" no Sobre).
+- A redução de ruído (DeepFilterNet3) continua igual: ela já era otimizada e já deixa de processar em silêncio.
+
 ## [1.3.6] - 2026-12-19
 
 ### Melhorado
@@ -174,7 +187,8 @@ Versão de auditoria completa de segurança e qualidade.
 - Áudio PCM de 16 bits a 48 kHz sem compressão, jitter buffer adaptativo e anti-perda por redundância.
 - Pareamento por PIN de 6 dígitos com desafio-resposta HMAC-SHA256.
 
-[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.3.6...HEAD
+[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/Davibzf/BezraMic/compare/v1.3.6...v1.4.0
 [1.3.6]: https://github.com/Davibzf/BezraMic/compare/v1.3.5...v1.3.6
 [1.3.5]: https://github.com/Davibzf/BezraMic/compare/v1.3.4...v1.3.5
 [1.3.4]: https://github.com/Davibzf/BezraMic/compare/v1.3.3...v1.3.4

@@ -1,5 +1,5 @@
 # Mantém as dependências atualizadas com poucos PRs: as ações do GitHub (fixadas por SHA no build.yml)
-# e as bibliotecas do PC (Cargo e npm) e do Android (Gradle), uma vez por semana. Atualizações
+# e as bibliotecas do PC (Cargo) e do Android (Gradle), uma vez por semana. Atualizações
 # menores e de correção vêm agrupadas num PR por ecossistema; as maiores vêm separadas.
 version: 2
 updates:
@@ -20,18 +20,6 @@ updates:
     open-pull-requests-limit: 5
     groups:
       cargo-menores:
-        patterns: ["*"]
-        update-types: [minor, patch]
-    commit-message:
-      prefix: "PC"
-
-  - package-ecosystem: npm
-    directory: /desktop
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      npm-menores:
         patterns: ["*"]
         update-types: [minor, patch]
     commit-message:
