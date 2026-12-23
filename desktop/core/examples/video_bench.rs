@@ -11,7 +11,7 @@ use std::time::Instant;
 use bezra_mic_core::protocol::VideoConfig;
 use bezra_mic_core::sim::{extract_sps_pps, SyntheticCamera};
 use bezra_mic_core::video::{DecodeOutcome, H264Decoder, VideoOptions};
-use bezra_mic_core::yuv::{ColorSpace, VideoFrame};
+use bezra_mic_core::yuv::{copy_plane, ColorSpace, Rotation, VideoFrame};
 
 fn stats(mut v: Vec<f64>) -> String {
     v.sort_by(f64::total_cmp);
@@ -39,8 +39,26 @@ fn decode_run(aus: &[(bool, Vec<u8>)], cfg: &Arc<VideoConfig>, want: bool) -> (V
     (times, last)
 }
 
+/// Só a cópia do plano Y com rotação (sem o decodificador, que varia muito de um quadro a outro).
+fn copy_only(w: usize, h: usize) {
+    let src: Vec<u8> = (0..w * h).map(|i| (i * 7 + i / w) as u8).collect();
+    let mut dst = vec![0u8; w * h];
+    for (rot, mirror, name) in [(Rotation::R0, false, "0°"), (Rotation::R90, false, "90°"), (Rotation::R270, true, "270° + espelho")] {
+        let (dw, _) = if rot.swaps() { (h, w) } else { (w, h) };
+        let mut t = Vec::new();
+        for _ in 0..200 {
+            let a = Instant::now();
+            copy_plane(&src, w, w, h, &mut dst, dw, rot, mirror);
+            t.push(a.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(&dst);
+        }
+        println!("  cópia do plano Y, {name:<15} {}", stats(t));
+    }
+}
+
 fn main() {
     let n: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(300);
+    copy_only(1280, 720);
     for (w, h) in [(1280usize, 720usize), (1920, 1080)] {
         let mut cam = SyntheticCamera::new(w, h, 30, None).expect("codificador");
         let mut aus = Vec::with_capacity(n);

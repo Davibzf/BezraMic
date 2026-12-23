@@ -28,8 +28,10 @@ const PUNCH_EVERY: Duration = Duration::from_millis(500);
 /// Tempo máximo para uma escrita no TCP: se o celular parar de ler (janela cheia), a
 /// escrita não pode travar para sempre segurando o `writer` (e com ele a interface).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Período de leitura curto: permite checar o pedido de parada e o prazo total.
+/// Período de leitura curto no handshake: permite checar o pedido de parada e o prazo total.
 const POLL_EVERY: Duration = Duration::from_millis(200);
+/// Conectado: prazo de leitura do laço de controle (o mesmo período do PING).
+const IDLE_POLL: Duration = PING_EVERY;
 /// Teto para o "tente de novo em" informado pelo celular. O AUTH_FAIL chega antes de o
 /// celular provar que conhece o PIN, então um impostor na rede poderia pedir horas de espera.
 const MAX_RETRY_AFTER_MS: u32 = 5 * 60 * 1000;
@@ -682,6 +684,7 @@ fn run(
     let mut last_clock: Option<Instant> = None;
     let mut clocks_sent = 0u32;
     let mut burst_timeout = false;
+    tcp.set_read_timeout(Some(IDLE_POLL)).ok();
     let result = loop {
         if stop.load(Relaxed) {
             break Ok(());
@@ -713,13 +716,16 @@ fn run(
             break Err(RunError::Other("O celular parou de responder (Wi-Fi caiu ou app foi fechado)".into()));
         }
         // durante a rajada de relógio, acorda a tempo do próximo CLOCK (o prazo de leitura do
-        // socket também, senão cada leitura espera POLL_EVERY inteiro)
+        // socket também, senão cada leitura espera o prazo inteiro). Fora dela a leitura espera
+        // até IDLE_POLL: o PING sai a cada ~1 s + RTT (o PONG acorda o laço) e o pedido de parada
+        // não precisa de checagem periódica (`Session::stop` fecha o socket e a leitura volta
+        // na hora).
         let in_burst = cap_video && clocks_sent < CLOCK_BURST;
         if in_burst != burst_timeout {
             burst_timeout = in_burst;
-            tcp.set_read_timeout(Some(if in_burst { CLOCK_BURST_EVERY } else { POLL_EVERY })).ok();
+            tcp.set_read_timeout(Some(if in_burst { CLOCK_BURST_EVERY } else { IDLE_POLL })).ok();
         }
-        let poll = if in_burst { CLOCK_BURST_EVERY } else { POLL_EVERY };
+        let poll = if in_burst { CLOCK_BURST_EVERY } else { IDLE_POLL };
         match poll_frame(&mut tcp, &mut frames, Instant::now() + poll, stop) {
             Ok(None) => continue,
             Ok(Some(frame)) => {
