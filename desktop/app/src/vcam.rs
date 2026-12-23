@@ -25,6 +25,7 @@ use serde::Serialize;
 pub const FRIENDLY_NAME: &str = "Bezra Cam";
 
 /// Comando sugerido no Linux para criar o dispositivo.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const LINUX_MODPROBE: &str = "sudo modprobe v4l2loopback devices=1 video_nr=10 card_label=\"Bezra Cam\" exclusive_caps=1";
 
 /// Um destino de câmera virtual. `send` recebe o quadro como veio do celular (qualquer tamanho,
@@ -196,6 +197,7 @@ impl I420Buf {
         (&self.data[..yl], &self.data[yl..yl + cl], &self.data[yl + cl..yl + 2 * cl])
     }
     /// Converte para YUYV (4:2:2 intercalado), o formato que todo app de webcam aceita.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn write_yuyv(&self, out: &mut [u8]) {
         let (w, h) = (self.w, self.h);
         let (y, u, v) = self.planes();

@@ -198,205 +198,218 @@ export component PinModal inherits Rectangle {
 
 export component SettingsModal inherits Rectangle {
     callback close();
-    Backdrop {
-        dismiss => {
-            root.close();
-        }
+    // o foco vem para a janela ao abrir: Esc fecha (as teclas não tratadas sobem até aqui)
+    init => {
+        fs.focus();
     }
-    ModalCard {
-        width: min(560px, root.width - 40px);
-        height: lay.preferred-height;
-        lay := VerticalLayout {
-            padding: 26px;
-            spacing: 0;
-            HorizontalLayout {
-                VerticalLayout {
-                    Eyebrow {
-                        text: "AJUSTES";
-                        index: true;
-                    }
-                    Text {
-                        text: "Preferências";
-                        font-family: T.font-display;
-                        font-size: 24px;
-                        font-weight: 600;
-                        letter-spacing: -0.7px;
-                        color: T.text;
-                        height: 44px;
-                        vertical-alignment: center;
-                    }
-                }
-                Rectangle { }
-                VerticalLayout {
-                    alignment: start;
-                    IconBtn {
-                        icon: "x";
-                        label: "Fechar";
-                        clicked => {
-                            root.close();
-                        }
-                    }
-                }
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.close();
+                return accept;
             }
-            Rectangle {
-                height: 16px;
+            reject
+        }
+        Backdrop {
+            dismiss => {
+                root.close();
             }
-            Rectangle {
-                height: 1px;
-                background: T.dark ? T.border-strong : T.text;
-            }
-            Pref {
-                title: "Reconectar sozinho";
-                sub: "Se o Wi-Fi oscilar ou o cabo soltar, volta a conectar automaticamente.";
-                checked: S.auto-reconnect;
-                toggled(v) => {
-                    A.set-pref("autoReconnect", v);
-                }
-            }
-            Pref {
-                title: "Conectar ao abrir";
-                sub: "Conecta ao último celular pareado assim que ele aparecer.";
-                checked: S.connect-on-start;
-                toggled(v) => {
-                    A.set-pref("connectOnStart", v);
-                }
-            }
-            Pref {
-                title: "Iniciar minimizado";
-                sub: "Abre direto na bandeja do sistema.";
-                checked: S.start-minimized;
-                toggled(v) => {
-                    A.set-pref("startMinimized", v);
-                }
-            }
-            Pref {
-                title: "Fechar para a bandeja";
-                sub: "O X esconde a janela e o microfone continua funcionando.";
-                checked: S.close-to-tray;
-                toggled(v) => {
-                    A.set-pref("closeToTray", v);
-                }
-            }
-            Rectangle {
-                min-height: sc.preferred-height;
-                Rectangle {
-                    y: parent.height - 1px;
-                    height: 1px;
-                    background: T.border;
-                }
-                sc := HorizontalLayout {
-                    padding-top: 14px;
-                    padding-bottom: 14px;
-                    spacing: 18px;
+        }
+        ModalCard {
+            width: min(560px, root.width - 40px);
+            height: lay.preferred-height;
+            lay := VerticalLayout {
+                padding: 26px;
+                spacing: 0;
+                HorizontalLayout {
                     VerticalLayout {
-                        alignment: center;
-                        spacing: 1px;
-                        Text {
-                            text: "Atalho de mudo";
-                            color: T.text;
-                            font-weight: 500;
+                        Eyebrow {
+                            text: "AJUSTES";
+                            index: true;
                         }
                         Text {
-                            text: "Funciona em qualquer app, mesmo com a janela escondida.";
-                            color: T.muted;
-                            font-size: 12.5px;
-                            wrap: word-wrap;
-                        }
-                        if S.shortcut-warn != "": Text {
-                            text: S.shortcut-warn;
-                            color: T.warning;
-                            font-size: 12.5px;
+                            text: "Preferências";
+                            font-family: T.font-display;
+                            font-size: 24px;
                             font-weight: 600;
-                            wrap: word-wrap;
+                            letter-spacing: -0.7px;
+                            color: T.text;
+                            height: 44px;
+                            vertical-alignment: center;
                         }
                     }
+                    Rectangle { }
                     VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            border-radius: T.r-sm;
-                            background: T.input;
-                            border-width: 1px;
-                            border-color: T.border-strong;
-                            height: 30px;
-                            width: kbd.preferred-width + 20px;
-                            kbd := Text {
-                                text: S.shortcut;
-                                font-family: T.font-mono;
-                                font-size: 12px;
-                                color: T.text;
+                        alignment: start;
+                        IconBtn {
+                            icon: "x";
+                            label: "Fechar";
+                            clicked => {
+                                root.close();
                             }
                         }
                     }
                 }
-            }
-            // sobre
-            HorizontalLayout {
-                padding-top: 20px;
-                spacing: 14px;
-                Image {
-                    source: T.dark ? @image-url("img/logo-on-dark.png") : @image-url("img/logo-on-light.png");
-                    height: 26px;
-                    width: 95px;
-                    image-fit: contain;
+                Rectangle {
+                    height: 16px;
                 }
-                Text {
-                    horizontal-stretch: 1;
-                    text: S.about;
-                    font-family: T.font-mono;
-                    font-size: 12px;
-                    color: T.muted;
-                    vertical-alignment: center;
-                    overflow: elide;
+                Rectangle {
+                    height: 1px;
+                    background: T.dark ? T.border-strong : T.text;
                 }
-            }
-            HorizontalLayout {
-                padding-top: 14px;
-                spacing: 8px;
-                alignment: start;
-                Btn {
-                    kind: "ghost";
-                    sm: true;
-                    text: "bezratech.com.br";
-                    ext: true;
-                    clicked => {
-                        A.open-site();
+                Pref {
+                    title: "Reconectar sozinho";
+                    sub: "Se o Wi-Fi oscilar ou o cabo soltar, volta a conectar automaticamente.";
+                    checked: S.auto-reconnect;
+                    toggled(v) => {
+                        A.set-pref("autoReconnect", v);
                     }
                 }
-                Btn {
-                    kind: "ghost";
-                    sm: true;
-                    text: "Abrir logs";
-                    clicked => {
-                        A.open-logs();
+                Pref {
+                    title: "Conectar ao abrir";
+                    sub: "Conecta ao último celular pareado assim que ele aparecer.";
+                    checked: S.connect-on-start;
+                    toggled(v) => {
+                        A.set-pref("connectOnStart", v);
                     }
                 }
-                Btn {
-                    kind: "danger";
-                    sm: true;
-                    text: "Sair do app";
-                    clicked => {
-                        A.quit();
+                Pref {
+                    title: "Iniciar minimizado";
+                    sub: "Abre direto na bandeja do sistema.";
+                    checked: S.start-minimized;
+                    toggled(v) => {
+                        A.set-pref("startMinimized", v);
                     }
                 }
-            }
-            // crédito da licença royalty-free do Slint
-            HorizontalLayout {
-                padding-top: 14px;
-                spacing: 6px;
-                alignment: start;
-                Text {
-                    text: "Feito com";
-                    font-size: 12px;
-                    color: T.subtle;
+                Pref {
+                    title: "Fechar para a bandeja";
+                    sub: "O X esconde a janela e o microfone continua funcionando.";
+                    checked: S.close-to-tray;
+                    toggled(v) => {
+                        A.set-pref("closeToTray", v);
+                    }
                 }
-                Text {
-                    text: "Slint ↗";
-                    font-size: 12px;
-                    color: T.accent-text;
-                    TouchArea {
-                        mouse-cursor: pointer;
+                Rectangle {
+                    min-height: sc.preferred-height;
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: T.border;
+                    }
+                    sc := HorizontalLayout {
+                        padding-top: 14px;
+                        padding-bottom: 14px;
+                        spacing: 18px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: "Atalho de mudo";
+                                color: T.text;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: "Funciona em qualquer app, mesmo com a janela escondida.";
+                                color: T.muted;
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                            }
+                            if S.shortcut-warn != "": Text {
+                                text: S.shortcut-warn;
+                                color: T.warning;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                border-radius: T.r-sm;
+                                background: T.input;
+                                border-width: 1px;
+                                border-color: T.border-strong;
+                                height: 30px;
+                                width: kbd.preferred-width + 20px;
+                                kbd := Text {
+                                    text: S.shortcut;
+                                    font-family: T.font-mono;
+                                    font-size: 12px;
+                                    color: T.text;
+                                }
+                            }
+                        }
+                    }
+                }
+                // sobre
+                HorizontalLayout {
+                    padding-top: 20px;
+                    spacing: 14px;
+                    Image {
+                        source: T.dark ? @image-url("img/logo-on-dark.png") : @image-url("img/logo-on-light.png");
+                        height: 26px;
+                        width: 95px;
+                        image-fit: contain;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: S.about;
+                        font-family: T.font-mono;
+                        font-size: 12px;
+                        color: T.muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                HorizontalLayout {
+                    padding-top: 14px;
+                    spacing: 8px;
+                    alignment: start;
+                    Btn {
+                        kind: "ghost";
+                        sm: true;
+                        text: "bezratech.com.br";
+                        ext: true;
                         clicked => {
-                            A.open-slint();
+                            A.open-site();
+                        }
+                    }
+                    Btn {
+                        kind: "ghost";
+                        sm: true;
+                        text: "Abrir logs";
+                        clicked => {
+                            A.open-logs();
+                        }
+                    }
+                    Btn {
+                        kind: "danger";
+                        sm: true;
+                        text: "Sair do app";
+                        clicked => {
+                            A.quit();
+                        }
+                    }
+                }
+                // crédito da licença royalty-free do Slint
+                HorizontalLayout {
+                    padding-top: 14px;
+                    spacing: 6px;
+                    alignment: start;
+                    Text {
+                        text: "Feito com";
+                        font-size: 12px;
+                        color: T.subtle;
+                    }
+                    Text {
+                        text: "Slint ↗";
+                        font-size: 12px;
+                        color: T.accent-text;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                A.open-slint();
+                            }
                         }
                     }
                 }

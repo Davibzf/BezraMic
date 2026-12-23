@@ -262,8 +262,9 @@ O modo demonstração (`BZMIC_DEMO=connected | idle | nocable | light | badpin`)
 fictícios; `BZMIC_UPDATE`, `BZMIC_VIDEO`, `BZMIC_PLATFORM` e `BZMIC_OPEN` escolhem o resto da tela (lista em
 `desktop/app/src/demo.rs`).
 
-No Linux, compilar pede `libxkbcommon-dev`, `libfontconfig1-dev`, `libasound2-dev` e `libudev-dev`
-(`sudo apt install pkg-config libxkbcommon-dev libfontconfig1-dev libasound2-dev libudev-dev`).
+No Linux, compilar pede `sudo apt install build-essential pkg-config libfontconfig1-dev libasound2-dev`. Para
+rodar: `libfontconfig1`, `libasound2`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libxcursor1`, `libxi6` (X11) ou
+`libwayland-client0`/`libwayland-cursor0` (Wayland) — já vêm em qualquer desktop; não precisa mais do WebKitGTK.
 
 A interface usa o [Slint](https://slint.dev) sob a licença *Royalty-free* (créditos na tela de Preferências).
 

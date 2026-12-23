@@ -293,7 +293,10 @@ export component AppWindow inherits Window {
     in-out property <string> manual-ip;
     in-out property <string> manual-pin;
 
-    // Esc fecha as janelas; Tab passa pelos controles
+    init => {
+        keys.focus();
+    }
+    // Esc fecha as janelas: as teclas que ninguém tratou sobem até aqui
     keys := FocusScope {
         key-pressed(e) => {
             if (e.text == Key.Escape) {
@@ -308,60 +311,60 @@ export component AppWindow inherits Window {
             }
             reject
         }
-    }
 
-    VerticalLayout {
-        TitleBar {
-            open-settings => {
-                root.settings-open = true;
-            }
-        }
-        if S.upd-show && !S.uo-show: HorizontalLayout {
-            padding-top: 8px;
-            padding-left: 20px;
-            padding-right: 20px;
-            UpdateBar { }
-        }
-        HorizontalLayout {
-            vertical-stretch: 1;
-            padding: 18px;
-            spacing: 18px;
-            ScrollCol {
-                min-width: 360px;
-                max-width: 400px;
-                preferred-width: 0;
-                horizontal-stretch: 0.4;
-                ConnectionColumn {
-                    manual-ip <=> root.manual-ip;
-                    manual-pin <=> root.manual-pin;
+        VerticalLayout {
+            TitleBar {
+                open-settings => {
+                    root.settings-open = true;
                 }
             }
-            ScrollCol {
-                preferred-width: 0;
-                horizontal-stretch: 0.6;
-                Hero {
-                    narrow: root.width <= 1040px;
+            if S.upd-show && !S.uo-show: HorizontalLayout {
+                padding-top: 8px;
+                padding-left: 20px;
+                padding-right: 20px;
+                UpdateBar { }
+            }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                padding: 18px;
+                spacing: 18px;
+                ScrollCol {
+                    min-width: 360px;
+                    max-width: 400px;
+                    preferred-width: 0;
+                    horizontal-stretch: 0.4;
+                    ConnectionColumn {
+                        manual-ip <=> root.manual-ip;
+                        manual-pin <=> root.manual-pin;
+                    }
                 }
-                CameraCard { }
-                OutputCard { }
+                ScrollCol {
+                    preferred-width: 0;
+                    horizontal-stretch: 0.6;
+                    Hero {
+                        narrow: root.width <= 1040px;
+                    }
+                    CameraCard { }
+                    OutputCard { }
+                }
             }
         }
-    }
 
-    Toasts {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height - 18px;
-    }
-
-    if root.settings-open: SettingsModal {
-        close => {
-            root.settings-open = false;
+        Toasts {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height - 18px;
         }
+
+        if root.settings-open: SettingsModal {
+            close => {
+                root.settings-open = false;
+            }
+        }
+        if S.pin-open: PinModal { }
+        if S.uo-show: UpdateOverlay { }
     }
-    if S.pin-open: PinModal { }
-    if S.uo-show: UpdateOverlay { }
 }
 
 // ícone na bandeja do sistema (clique abre a janela; menu: abrir, silenciar, sair)
