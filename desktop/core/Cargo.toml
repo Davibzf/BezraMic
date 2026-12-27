@@ -13,7 +13,7 @@ rand = "0.8"
 parking_lot = "0.12"
 log = "0.4"
 thiserror = "2"
-if-addrs = "0.13"
+if-addrs = "0.16"
 cpal = "0.15"
 rtrb = "0.3"
 nnnoiseless = { version = "0.5", default-features = false }
