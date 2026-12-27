@@ -18,14 +18,14 @@ fun secret(name: String): String? = System.getenv(name) ?: keyProps.getProperty(
 
 android {
     namespace = "br.com.bezratech.mic"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "br.com.bezratech.mic"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 14
-        versionName = "1.4.0"
+        targetSdk = 36
+        versionCode = 15
+        versionName = "1.4.1"
         // SHA-256 do certificado oficial de release (BEZRA_RELEASE_CERT_SHA256 ou -PBEZRA_RELEASE_CERT_SHA256).
         // Com ele, a atualização pelo app recusa APK assinado por outra chave em vez de sugerir reinstalar.
         // Vazio (builds locais/PR): mantém o comportamento antigo.
@@ -53,6 +53,24 @@ android {
                 keyAlias = debug.keyAlias
                 keyPassword = debug.keyPassword
             }
+        }
+    }
+
+    // Duas distribuições do mesmo app (mesmo applicationId e mesma chave, então dá para trocar de
+    // uma para a outra sem desinstalar):
+    // - github: APK do site/GitHub, com a atualização pelo próprio app.
+    // - play: Google Play. A política da Play proíbe o app se atualizar por fora da loja, então esta
+    //   versão não tem o atualizador nem as permissões de instalar/desinstalar pacotes; quem atualiza é a Play.
+    flavorDimensions += "loja"
+    productFlavors {
+        create("github") {
+            dimension = "loja"
+            isDefault = true
+            buildConfigField("boolean", "SELF_UPDATE", "true")
+        }
+        create("play") {
+            dimension = "loja"
+            buildConfigField("boolean", "SELF_UPDATE", "false")
         }
     }
 

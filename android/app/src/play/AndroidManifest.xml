@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Versão da Google Play: sem atualização pelo próprio app (a Play atualiza). Remove as permissões
+     de instalar/desinstalar pacotes (restritas na Play) e os receptores do atualizador. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove" />
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" tools:node="remove" />
+
+    <application>
+        <receiver android:name=".update.InstallReceiver" tools:node="remove" />
+        <receiver android:name=".update.UpdatedReceiver" tools:node="remove" />
+    </application>
+</manifest>

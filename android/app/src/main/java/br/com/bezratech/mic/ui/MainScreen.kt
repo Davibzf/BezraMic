@@ -857,7 +857,7 @@ fun PermissionScreen(onGrant: () -> Unit) {
         Spacer(Modifier.height(28.dp))
         Eyebrow("Bezra Mic")
         Spacer(Modifier.height(10.dp))
-        Text("Seu celular,\nmicrofone do PC.", style = BzType.display.copy(fontSize = 34.sp, lineHeight = 38.sp), color = Bz.Cream50)
+        Text("Seu celular,\nmicrofone e webcam\ndo PC.", style = BzType.display.copy(fontSize = 34.sp, lineHeight = 38.sp), color = Bz.Cream50)
         Spacer(Modifier.height(14.dp))
         Text(
             "Para transmitir sua voz, o app precisa acessar o microfone. O áudio vai direto para o seu computador pela sua rede ou cabo — nada passa pela internet.",

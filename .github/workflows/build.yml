@@ -93,7 +93,7 @@ jobs:
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" >/dev/null
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -136,8 +136,12 @@ jobs:
         run: |
           chmod +x gradlew
           set -o pipefail
-          ./gradlew --no-daemon assembleRelease 2>&1 | tee ../gradle.log
-          mkdir -p ../dist && cp app/build/outputs/apk/release/app-release.apk ../dist/BezraMic-Android.apk
+          # github: APK do site, com atualização pelo app. play: pacote .aab para enviar à Google Play
+          # (sem o atualizador e sem as permissões de instalar pacotes; ver android/app/src/play).
+          ./gradlew --no-daemon assembleGithubRelease bundlePlayRelease 2>&1 | tee ../gradle.log
+          mkdir -p ../dist
+          cp app/build/outputs/apk/github/release/app-github-release.apk ../dist/BezraMic-Android.apk
+          cp app/build/outputs/bundle/playRelease/app-play-release.aab ../dist/BezraMic-Android-PlayStore.aab
       - name: Publicar o certificado do APK (BezraMic-Android.cert.txt)
         run: |
           # O app baixa este arquivo antes do APK: se o certificado for diferente do app instalado
@@ -180,7 +184,7 @@ jobs:
           BEZRA_PROBE: ${{ github.workspace }}/desktop/target/release/examples/probe
         run: |
           set -o pipefail
-          ./gradlew --no-daemon testDebugUnitTest 2>&1 | tee ../gradle.log
+          ./gradlew --no-daemon testGithubDebugUnitTest testPlayDebugUnitTest 2>&1 | tee ../gradle.log
       - name: Resumo do erro
         if: failure()
         run: |
@@ -202,6 +206,7 @@ jobs:
           path: |
             dist/BezraMic-Android.apk
             dist/BezraMic-Android.cert.txt
+            dist/BezraMic-Android-PlayStore.aab
 
   windows:
     name: Windows (instalador)
@@ -510,7 +515,7 @@ jobs:
         if: steps.v.outputs.skip == 'false'
         working-directory: dist
         run: |
-          for f in BezraMic-Windows-Setup.exe BezraMic-Android.apk BezraMic-Android.cert.txt BezraMic-Linux.deb BezraMic-Linux.AppImage; do
+          for f in BezraMic-Windows-Setup.exe BezraMic-Android.apk BezraMic-Android.cert.txt BezraMic-Android-PlayStore.aab BezraMic-Linux.deb BezraMic-Linux.AppImage; do
             [ -s "$f" ] || { echo "::error::Faltou $f"; exit 1; }
           done
           # O macOS (beta) é opcional; a falta dele vai para as notas da versão.

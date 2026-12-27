@@ -111,6 +111,7 @@ object Updater {
 
     /** Confere em segundo plano (no máximo a cada 6 h, a não ser que `force`). */
     fun check(ctx: Context, force: Boolean = false) {
+        if (!BuildConfig.SELF_UPDATE) return // versão da Play: quem atualiza é a loja
         val now = System.currentTimeMillis()
         if (busy.get() || (!force && now - checkedAt < 6 * 3600_000L)) return
         if (_state.value.stage in setOf(Stage.DOWNLOADING, Stage.INSTALLING)) return
@@ -193,6 +194,7 @@ object Updater {
 
     /** Botão "Atualizar" / "Tentar de novo": baixa (se preciso) e instala. Idempotente. */
     fun start(ctx: Context) {
+        if (!BuildConfig.SELF_UPDATE) return // versão da Play: quem atualiza é a loja
         val r = remote ?: return
         if (streaming()) return // a tela mostra "Termine a transmissão para atualizar"
         if (_state.value.stage == Stage.INSTALLING && sessionAlive(ctx)) return // já instalando
@@ -368,6 +370,7 @@ object Updater {
 
     /** Abre a tela do Android para permitir instalar atualizações pelo Bezra Mic. */
     fun openPermission(ctx: Context) {
+        if (!BuildConfig.SELF_UPDATE) return // versão da Play: quem atualiza é a loja
         setResumePending(ctx, true)
         runCatching {
             ctx.startActivity(
@@ -382,6 +385,7 @@ object Updater {
 
     /** App voltou para a tela: confere atualizações, retoma após a permissão e vigia a instalação. */
     fun onResume(ctx: Context) {
+        if (!BuildConfig.SELF_UPDATE) return // versão da Play: quem atualiza é a loja
         foreground = true
         val app = ctx.applicationContext
         // na primeira abertura do processo: sessões que ficaram de uma tentativa anterior (app fechado no meio)
@@ -499,6 +503,7 @@ object Updater {
 
     /** Botão "Confirmar": reabre a janela de confirmação do Android (bloqueada ou fechada antes). */
     fun confirmInstall(ctx: Context) {
+        if (!BuildConfig.SELF_UPDATE) return // versão da Play: quem atualiza é a loja
         val confirm = pendingConfirm
         if (confirm == null || !sessionAlive(ctx)) {
             endSession(ctx, abandon = true)
@@ -572,6 +577,7 @@ object Updater {
      * "Desinstalar". No Android 8/9 (salvar em Downloads exigiria outra permissão), baixa pelo navegador.
      */
     fun prepareReinstall(ctx: Context) {
+        if (!BuildConfig.SELF_UPDATE) return // versão da Play: quem atualiza é a loja
         val r = remote
         val app = ctx.applicationContext
         if (r == null || Build.VERSION.SDK_INT < 29) {
@@ -643,6 +649,7 @@ object Updater {
 
     /** Botão "Desinstalar": abre a desinstalação do Android (exige REQUEST_DELETE_PACKAGES no manifesto). */
     fun uninstallForReinstall(ctx: Context) {
+        if (!BuildConfig.SELF_UPDATE) return // versão da Play: quem atualiza é a loja
         val ok = runCatching {
             ctx.startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }.isSuccess

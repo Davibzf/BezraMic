@@ -10,6 +10,15 @@ e o site mostra os itens dela no histórico de novidades.
 
 ## [Não lançado]
 
+## [1.4.1] - 2026-12-27
+
+### Novo
+- **App Android pronto para a Google Play.** Cada versão agora traz também o `BezraMic-Android-PlayStore.aab`, o pacote para enviar à Play. A versão da Play é atualizada pela própria loja, então ela não tem o botão de atualização nem as permissões de instalar/desinstalar apps. O APK do site continua igual, com atualização pelo app, e os dois usam a mesma assinatura: dá para trocar de um para o outro sem desinstalar.
+- Política de privacidade publicada no site (bezramic.vercel.app/privacidade.html): o Bezra Mic não coleta dados, e o áudio e o vídeo vão direto para o seu computador.
+
+### Melhorado
+- O app Android agora tem como alvo o Android 16 (API 36), como a Google Play exige.
+
 ## [1.4.0] - 2026-12-23
 
 ### Melhorado
@@ -187,7 +196,8 @@ Versão de auditoria completa de segurança e qualidade.
 - Áudio PCM de 16 bits a 48 kHz sem compressão, jitter buffer adaptativo e anti-perda por redundância.
 - Pareamento por PIN de 6 dígitos com desafio-resposta HMAC-SHA256.
 
-[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.4.0...HEAD
+[Não lançado]: https://github.com/Davibzf/BezraMic/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/Davibzf/BezraMic/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/Davibzf/BezraMic/compare/v1.3.6...v1.4.0
 [1.3.6]: https://github.com/Davibzf/BezraMic/compare/v1.3.5...v1.3.6
 [1.3.5]: https://github.com/Davibzf/BezraMic/compare/v1.3.4...v1.3.5

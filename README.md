@@ -254,7 +254,7 @@ cargo run -p bezra-mic-core --example fake_phone -- 123456   # celular simulado 
 # Android
 cd android
 ./gradlew assembleDebug          # APK de debug
-./gradlew testDebugUnitTest      # testes (protocolo + teste cruzado com BEZRA_PROBE)
+./gradlew testGithubDebugUnitTest testPlayDebugUnitTest   # testes (protocolo + teste cruzado com BEZRA_PROBE)
 ./gradlew recordRoborazziDebug   # capturas de tela da interface (app/build/outputs/roborazzi)
 ```
 
