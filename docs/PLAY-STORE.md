@@ -34,7 +34,7 @@ atualizar pela Play (e vice-versa) sem desinstalar. A mesma chave também é a "
 ## 4. Ficha da loja e formulários
 Copie de `android/play-store/LISTING.md`:
 - **Página principal da loja**: nome, descrição curta, descrição completa, ícone, gráfico de recursos e capturas.
-- **Política de privacidade**: https://bezramic.vercel.app/privacidade.html
+- **Política de privacidade**: https://bezramic.bezratech.com.br/privacidade.html
 - **Acesso ao app**, **Anúncios** (não), **Classificação do conteúdo**, **Público-alvo**,
   **Segurança dos dados** (nada coletado) e **Serviços em primeiro plano** (microfone e câmera,
   com o vídeo curto descrito no LISTING.md).

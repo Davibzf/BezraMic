@@ -58,7 +58,7 @@ O Bezra Mic foi feito para uso em **redes de confiança** (casa, escritório) ou
   O PIN impede conexões não autorizadas, mas não substitui uma rede segura.
 * **Descoberta na rede:** o celular responde ao broadcast de descoberta com o nome do aparelho, visível para a rede local.
 * **Instaladores sem certificado pago:** o Windows (SmartScreen) e o Android (Play Protect) mostram avisos. Baixe só
-  da página oficial [bezramic.vercel.app](https://bezramic.vercel.app) ou das Releases do GitHub e, se quiser,
+  da página oficial [bezramic.bezratech.com.br](https://bezramic.bezratech.com.br) ou das Releases do GitHub e, se quiser,
   confira o `SHA256SUMS.txt`.
 * **Depuração USB:** a conexão por cabo usa o ADB, que exige a *Depuração USB* ligada. Desligue-a quando não estiver usando.
 

@@ -7,7 +7,7 @@
 <p align="center"><sub>Bezratech · Software · IA · Cibersegurança</sub></p>
 
 <p align="center">
-  <a href="https://bezramic.vercel.app"><b>Baixar e instalar →</b></a> · <a href="CHANGELOG.md">Novidades</a> · <a href="SECURITY.md">Segurança</a>
+  <a href="https://bezramic.bezratech.com.br"><b>Baixar e instalar →</b></a> · <a href="CHANGELOG.md">Novidades</a> · <a href="SECURITY.md">Segurança</a>
 </p>
 
 ---
@@ -28,7 +28,7 @@ OBS, Meet, Zoom, Teams, WhatsApp Desktop, jogos…) como um microfone e uma webc
 **Destaques:** áudio de 48 kHz sem compressão · **webcam** com qualquer câmera do celular, até 1080p e 60 fps ·
 modos Áudio, Câmera ou Áudio + Câmera · Wi-Fi ou cabo USB · **redução de ruído por IA** com 4 níveis ·
 **atualização automática** pelo próprio app · microfone virtual **VB-CABLE instalado automaticamente** e câmera
-**Bezra Cam** inclusa no Windows · pareamento seguro por PIN. Tudo grátis em **https://bezramic.vercel.app**.
+**Bezra Cam** inclusa no Windows · pareamento seguro por PIN. Tudo grátis em **https://bezramic.bezratech.com.br**.
 
 ## Como usar
 
@@ -237,7 +237,7 @@ ADB baixado numa versão fixa, conferida por SHA-256 e pela assinatura digital d
 
 O site de apresentação e download fica no repositório próprio
 [**Davibzf/Bezramicsite**](https://github.com/Davibzf/Bezramicsite), publicado em
-**https://bezramic.vercel.app**. Os botões de download apontam para
+**https://bezramic.bezratech.com.br**. Os botões de download apontam para
 `releases/latest/download/<arquivo>` deste repositório, então cada versão nova aparece lá sozinha.
 
 ## Desenvolvimento

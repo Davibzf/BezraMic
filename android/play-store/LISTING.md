@@ -32,7 +32,7 @@ PRIVADO DE VERDADE
 • Sem conta, sem cadastro, sem anúncios e sem rastreamento
 
 COMO USAR
-1. Instale o Bezra Mic no computador (Windows, Linux ou macOS), grátis em bezramic.vercel.app
+1. Instale o Bezra Mic no computador (Windows, Linux ou macOS), grátis em bezramic.bezratech.com.br
 2. Abra o app no celular e toque para ativar
 3. No computador, clique em Conectar e digite o PIN mostrado no celular
 
@@ -45,9 +45,9 @@ Ferramentas (alternativa: Comunicação)
 microfone, webcam, câmera, áudio, streaming
 
 ## Contato
-- Site: https://bezramic.vercel.app
+- Site: https://bezramic.bezratech.com.br
 - E-mail: (o e-mail público de desenvolvedor da sua conta da Play)
-- Política de privacidade: https://bezramic.vercel.app/privacidade.html
+- Política de privacidade: https://bezramic.bezratech.com.br/privacidade.html
 
 ## Gráficos (nesta pasta)
 - Ícone 512×512: `icon-512.png`
@@ -83,7 +83,7 @@ O app **não** contém anúncios.
 ## Acesso ao app
 Todas as funções ficam disponíveis sem login. Observação para os revisores:
 "O app transmite o microfone e a câmera do celular para o app Bezra Mic do computador
-(grátis em https://bezramic.vercel.app). Sem o computador, o app abre, pede as permissões e fica
+(grátis em https://bezramic.bezratech.com.br). Sem o computador, o app abre, pede as permissões e fica
 aguardando conexão, mostrando o PIN."
 
 ## Serviços em primeiro plano (Foreground service, Android 14+)

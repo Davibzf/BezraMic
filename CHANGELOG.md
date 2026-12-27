@@ -14,7 +14,7 @@ e o site mostra os itens dela no histórico de novidades.
 
 ### Novo
 - **App Android pronto para a Google Play.** Cada versão agora traz também o `BezraMic-Android-PlayStore.aab`, o pacote para enviar à Play. A versão da Play é atualizada pela própria loja, então ela não tem o botão de atualização nem as permissões de instalar/desinstalar apps. O APK do site continua igual, com atualização pelo app, e os dois usam a mesma assinatura: dá para trocar de um para o outro sem desinstalar.
-- Política de privacidade publicada no site (bezramic.vercel.app/privacidade.html): o Bezra Mic não coleta dados, e o áudio e o vídeo vão direto para o seu computador.
+- Política de privacidade publicada no site (bezramic.bezratech.com.br/privacidade.html): o Bezra Mic não coleta dados, e o áudio e o vídeo vão direto para o seu computador.
 
 ### Melhorado
 - O app Android agora tem como alvo o Android 16 (API 36), como a Google Play exige.
