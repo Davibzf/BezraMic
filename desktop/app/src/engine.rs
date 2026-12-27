@@ -1808,7 +1808,7 @@ impl Engine {
                     transport: g.conn.transport.clone(),
                     address: g.conn.address.clone(),
                     sample_rate: Some(info.sample_rate),
-                    frame_ms: (info.sample_rate > 0).then(|| info.frame_samples as f32 * 1000.0 / info.sample_rate as f32),
+                    frame_ms: (info.sample_rate > 0).then_some(info.frame_samples as f32 * 1000.0 / info.sample_rate.max(1) as f32),
                     redundancy: info.redundancy,
                     connected_at_ms: Some(self.started.elapsed().as_millis() as u64),
                     ..Default::default()
